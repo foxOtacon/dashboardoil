@@ -1,4 +1,9 @@
 .env
+.env.example
 .git
 .gitignore
 README.md
+/index.php
+/vehicles.php
+/transactions.php
+/import.php

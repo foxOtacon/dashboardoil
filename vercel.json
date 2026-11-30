@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/*.php": {
+      "runtime": "vercel-php@0.8.0",
+      "maxDuration": 30,
+      "includeFiles": "{config,DatabaseClient}.php,includes/**,pages/**"
+    }
+  },
+  "rewrites": [
+    { "source": "/", "destination": "/api/router.php?page=index" },
+    { "source": "/index.php", "destination": "/api/router.php?page=index" },
+    { "source": "/vehicles.php", "destination": "/api/router.php?page=vehicles" },
+    { "source": "/transactions.php", "destination": "/api/router.php?page=transactions" },
+    { "source": "/import.php", "destination": "/api/router.php?page=import" }
+  ]
+}

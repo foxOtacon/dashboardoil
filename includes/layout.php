@@ -18,8 +18,19 @@ function renderLayoutStart(array $opts): void
     $active = $opts['active'];
     $title = htmlspecialchars($opts['title'], ENT_QUOTES, 'UTF-8');
     $heading = htmlspecialchars($opts['heading'], ENT_QUOTES, 'UTF-8');
-    $script = htmlspecialchars($opts['script'], ENT_QUOTES, 'UTF-8');
+    $scriptPath = (string)$opts['script'];
     $hidePeriod = !empty($opts['hide_period_filter']);
+    $needsCharts = in_array($active, ['overview', 'vehicles'], true);
+
+    $rootDir = dirname(__DIR__);
+    $assetUrl = static function (string $relPath) use ($rootDir): string {
+        $full = $rootDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relPath);
+        $ver = is_file($full) ? (string)@filemtime($full) : '1';
+        return htmlspecialchars($relPath . '?v=' . $ver, ENT_QUOTES, 'UTF-8');
+    };
+    $styleUrl = $assetUrl('assets/style.css');
+    $commonJsUrl = $assetUrl('assets/common.js');
+    $pageJsUrl = $assetUrl($scriptPath);
 
     $navItems = [
         [
@@ -69,6 +80,7 @@ function renderLayoutStart(array $opts): void
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title><?= $title ?> · Fleet Fuel Analytics · Bug Solutions</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Thai:wght@400;500;600;700&display=swap">
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
@@ -93,10 +105,12 @@ function renderLayoutStart(array $opts): void
       }
     };
   </script>
-  <link rel="stylesheet" href="assets/style.css">
+  <link rel="stylesheet" href="<?= $styleUrl ?>">
+  <?php if ($needsCharts): ?>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="assets/common.js" defer></script>
-  <script src="<?= $script ?>" defer></script>
+  <?php endif; ?>
+  <script src="<?= $commonJsUrl ?>" defer></script>
+  <script src="<?= $pageJsUrl ?>" defer></script>
 </head>
 <body class="h-full font-sans text-slate-900 antialiased selection:bg-brand-100 selection:text-brand-800">
   <div id="loadingBar" class="loading-bar"></div>

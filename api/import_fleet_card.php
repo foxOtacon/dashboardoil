@@ -7,6 +7,7 @@ header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 
 require_once dirname(__DIR__) . '/DatabaseClient.php';
+require_once dirname(__DIR__) . '/includes/cache.php';
 
 /**
  * แผนผังคอลัมน์จริงในตาราง ser_fleet_card และชื่อ alias ที่มักพบในไฟล์ CSV จากธนาคาร/Excel
@@ -578,6 +579,10 @@ try {
                     throw $e;
                 }
             }
+        }
+
+        if ($insertedTotal > 0) {
+            FuelCache::invalidateAll();
         }
 
         echo json_encode([

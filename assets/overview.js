@@ -345,6 +345,7 @@
   function renderTopTable(data) {
     const tbody = $('overviewVehiclesBody');
     const top = (data.vehicles || []).slice(0, 10);
+    pageState.topVehicles = top;
     if (top.length === 0) {
       tbody.innerHTML = '<tr><td colspan="7" class="empty-state">ไม่พบข้อมูลการใช้น้ำมันในช่วงเวลานี้</td></tr>';
       return;
@@ -378,13 +379,6 @@
         </td>
       </tr>
     `).join('');
-
-    tbody.querySelectorAll('tr[data-idx]').forEach((tr) => {
-      tr.addEventListener('click', () => {
-        const v = top[Number(tr.dataset.idx)];
-        if (v) openVehicleModal(v);
-      });
-    });
   }
 
   function softHeatClass(grade) {
@@ -637,8 +631,8 @@
     `;
   }
 
-  async function loadPage() {
-    const data = await fetchFuelData();
+  async function loadPage(options) {
+    const data = await fetchFuelData(options);
     if (!data) return;
     pageState.data = data;
     renderKpis(data);
@@ -651,6 +645,12 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    $('overviewVehiclesBody')?.addEventListener('click', (e) => {
+      const tr = e.target.closest('tr[data-idx]');
+      if (!tr) return;
+      const v = (pageState.topVehicles || [])[Number(tr.dataset.idx)];
+      if (v) openVehicleModal(v);
+    });
     document.querySelectorAll('.cmp3m-view-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         pageState.cmp3mView = btn.dataset.view;

@@ -11,6 +11,9 @@ class DatabaseClient
     private string $apiKey;
     private bool $usePostOverride;
     private int $timeout;
+    private bool $sslVerify = true;
+    /** @var mixed CurlHandle|resource|null */
+    private $curlHandle = null;
 
     public function __construct(
         string $baseUrl,
@@ -26,6 +29,14 @@ class DatabaseClient
         $this->apiKey = $apiKey;
         $this->usePostOverride = $usePostOverride;
         $this->timeout = $timeout;
+    }
+
+    public function __destruct()
+    {
+        if ($this->curlHandle !== null) {
+            curl_close($this->curlHandle);
+            $this->curlHandle = null;
+        }
     }
 
     /**
@@ -88,6 +99,154 @@ class DatabaseClient
         }
 
         return $allRows;
+    }
+
+    /**
+     * ดึงข้อมูลหลาย query พร้อมกันแบบขนาน (Parallel) ด้วย cURL Multi
+     * รองรับการแบ่งหน้าอัตโนมัติ (pagination) สำหรับทุก job พร้อมกัน
+     *
+     * @param array<string, array{table: string, query?: array<string, string|int|array<int, string|int>>, pageSize?: int, maxPages?: int}> $jobs
+     * @return array<string, array<int, array<string, mixed>>>
+     */
+    public function selectAllParallel(array $jobs, int $maxConcurrency = 2): array
+    {
+        if ($jobs === []) {
+            return [];
+        }
+
+        if (!function_exists('curl_multi_init') || count($jobs) === 1) {
+            $results = [];
+            foreach ($jobs as $key => $job) {
+                $results[$key] = $this->selectAll(
+                    $job['table'],
+                    $job['query'] ?? [],
+                    (int)($job['pageSize'] ?? 1000),
+                    (int)($job['maxPages'] ?? 20)
+                );
+            }
+            return $results;
+        }
+
+        $results = [];
+        $activeJobs = [];
+        foreach ($jobs as $key => $job) {
+            $table = $job['table'];
+            if ($table !== '' && $table[0] === '_') {
+                throw new InvalidArgumentException("ตารางที่ขึ้นต้นด้วย '_' ({$table}) ไม่ถูกเปิดผ่าน API");
+            }
+            $results[$key] = [];
+            $activeJobs[$key] = [
+                'table' => $table,
+                'query' => $job['query'] ?? [],
+                'pageSize' => (int)($job['pageSize'] ?? 1000),
+                'maxPages' => (int)($job['maxPages'] ?? 20),
+                'page' => 0,
+                'retries' => 0,
+            ];
+        }
+
+        $headerLines = [
+            'apikey: ' . $this->apiKey,
+            'Authorization: Bearer ' . $this->apiKey,
+            'Accept: application/json',
+        ];
+        $limit = max(1, $maxConcurrency);
+
+        $mh = curl_multi_init();
+        try {
+            while ($activeJobs !== []) {
+                $batchJobs = array_slice($activeJobs, 0, $limit, true);
+                $handles = [];
+                foreach ($batchJobs as $key => $job) {
+                    $pageQuery = $job['query'];
+                    $pageQuery['limit'] = $job['pageSize'];
+                    $pageQuery['offset'] = $job['page'] * $job['pageSize'];
+
+                    $url = $this->baseUrl . '/rest/v1/' . rawurlencode($job['table'])
+                        . '?' . $this->buildQueryString($pageQuery);
+
+                    $ch = curl_init($url);
+                    if ($ch === false) {
+                        throw new RuntimeException('ไม่สามารถเริ่มต้น cURL ได้');
+                    }
+                    curl_setopt_array($ch, [
+                        CURLOPT_RETURNTRANSFER => true,
+                        CURLOPT_CUSTOMREQUEST => 'GET',
+                        CURLOPT_TIMEOUT => $this->timeout,
+                        CURLOPT_CONNECTTIMEOUT => 10,
+                        CURLOPT_FOLLOWLOCATION => false,
+                        CURLOPT_ENCODING => '',
+                        CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+                        CURLOPT_TCP_KEEPALIVE => 1,
+                        CURLOPT_HTTPHEADER => $headerLines,
+                        CURLOPT_SSL_VERIFYPEER => $this->sslVerify,
+                        CURLOPT_SSL_VERIFYHOST => $this->sslVerify ? 2 : 0,
+                    ]);
+                    curl_multi_add_handle($mh, $ch);
+                    $handles[$key] = $ch;
+                }
+
+                do {
+                    $mrc = curl_multi_exec($mh, $running);
+                    if ($running > 0) {
+                        curl_multi_select($mh, 0.2);
+                    }
+                } while ($running > 0 && $mrc === CURLM_OK);
+
+                $sslRetryKeys = [];
+                foreach ($handles as $key => $ch) {
+                    $errno = curl_errno($ch);
+                    $error = curl_error($ch);
+                    $statusCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                    $rawBody = curl_multi_getcontent($ch);
+
+                    curl_multi_remove_handle($mh, $ch);
+                    curl_close($ch);
+
+                    if (($errno === 60 || $errno === 77) && $this->sslVerify) {
+                        $sslRetryKeys[] = $key;
+                        continue;
+                    }
+
+                    // Retry once on transient connection errors (e.g. shared-hosting burst limit)
+                    if (in_array($errno, [7, 28, 35, 56], true) && $activeJobs[$key]['retries'] < 1) {
+                        $activeJobs[$key]['retries']++;
+                        $limit = 1; // back off to sequential for remaining batches
+                        continue;
+                    }
+
+                    if ($errno !== 0 || $rawBody === null) {
+                        throw new RuntimeException("cURL Error ({$errno}): {$error}");
+                    }
+
+                    $decoded = $rawBody !== '' ? json_decode($rawBody, true) : [];
+                    if ($statusCode >= 300) {
+                        $detail = is_array($decoded)
+                            ? json_encode($decoded, JSON_UNESCAPED_UNICODE)
+                            : substr((string)$rawBody, 0, 300);
+                        throw new RuntimeException("API Error HTTP {$statusCode}: {$detail}", $statusCode);
+                    }
+
+                    $batch = is_array($decoded) ? $decoded : [];
+                    foreach ($batch as $row) {
+                        $results[$key][] = $row;
+                    }
+
+                    $activeJobs[$key]['page']++;
+                    if (count($batch) < $activeJobs[$key]['pageSize'] || $activeJobs[$key]['page'] >= $activeJobs[$key]['maxPages']) {
+                        unset($activeJobs[$key]);
+                    }
+                }
+
+                if ($sslRetryKeys !== []) {
+                    $this->sslVerify = false;
+                }
+            }
+        } finally {
+            curl_multi_close($mh);
+        }
+
+        return $results;
     }
 
     /**
@@ -281,10 +440,12 @@ class DatabaseClient
         }
 
         if (function_exists('curl_init')) {
-            $execResult = $this->executeCurl($url, $method, $headerLines, $jsonPayload, true);
+            $execResult = $this->executeCurl($url, $method, $headerLines, $jsonPayload, $this->sslVerify);
 
             // บน Windows (XAMPP/WAMP/Laragon) มักไม่มี cacert.pem ทำให้เกิด cURL Error 60/77
-            if ($execResult['errno'] === 60 || $execResult['errno'] === 77) {
+            // จำค่า sslVerify = false ไว้ใน instance เพื่อไม่ต้องเสียเวลา retry ซ้ำทุก request
+            if ($this->sslVerify && ($execResult['errno'] === 60 || $execResult['errno'] === 77)) {
+                $this->sslVerify = false;
                 $execResult = $this->executeCurl($url, $method, $headerLines, $jsonPayload, false);
             }
 
@@ -293,8 +454,9 @@ class DatabaseClient
             }
         } else {
             // Fallback ใช้ PHP HTTP stream เมื่อไม่ได้เปิด extension=curl
-            $execResult = $this->executeStream($url, $method, $headerLines, $jsonPayload, true);
-            if ($execResult['errno'] !== 0 || $execResult['body'] === false) {
+            $execResult = $this->executeStream($url, $method, $headerLines, $jsonPayload, $this->sslVerify);
+            if ($this->sslVerify && ($execResult['errno'] !== 0 || $execResult['body'] === false)) {
+                $this->sslVerify = false;
                 $execResult = $this->executeStream($url, $method, $headerLines, $jsonPayload, false);
             }
             if ($execResult['errno'] !== 0 || $execResult['body'] === false) {
@@ -348,17 +510,28 @@ class DatabaseClient
         ?string $jsonPayload,
         bool $verifySsl
     ): array {
-        $ch = curl_init($url);
-        if ($ch === false) {
-            throw new RuntimeException('ไม่สามารถเริ่มต้น cURL ได้');
+        if ($this->curlHandle === null) {
+            $ch = curl_init();
+            if ($ch === false) {
+                throw new RuntimeException('ไม่สามารถเริ่มต้น cURL ได้');
+            }
+            $this->curlHandle = $ch;
+        } else {
+            curl_reset($this->curlHandle);
+            $ch = $this->curlHandle;
         }
 
         $responseHeaders = [];
         $curlOptions = [
+            CURLOPT_URL => $url,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_TIMEOUT => $this->timeout,
+            CURLOPT_CONNECTTIMEOUT => 10,
             CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_ENCODING => '',
+            CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+            CURLOPT_TCP_KEEPALIVE => 1,
             CURLOPT_HTTPHEADER => $headerLines,
             CURLOPT_SSL_VERIFYPEER => $verifySsl,
             CURLOPT_SSL_VERIFYHOST => $verifySsl ? 2 : 0,
@@ -386,7 +559,6 @@ class DatabaseClient
         $curlErrNo = curl_errno($ch);
         $curlError = curl_error($ch);
         $statusCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
 
         return [
             'errno' => $curlErrNo,

@@ -3,10 +3,20 @@ declare(strict_types=1);
 
 date_default_timezone_set('Asia/Bangkok');
 
+// เปิด gzip compression สำหรับ HTTP response (ลดขนาด JSON ได้ ~80%)
+if (
+    PHP_SAPI !== 'cli' &&
+    !ini_get('zlib.output_compression') &&
+    isset($_SERVER['HTTP_ACCEPT_ENCODING']) &&
+    strpos((string)$_SERVER['HTTP_ACCEPT_ENCODING'], 'gzip') !== false
+) {
+    ob_start('ob_gzhandler');
+}
+
 header('Content-Type: application/json; charset=utf-8');
-header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 
 require_once dirname(__DIR__) . '/DatabaseClient.php';
+require_once dirname(__DIR__) . '/includes/cache.php';
 
 function cleanStr($value): string
 {
@@ -30,9 +40,13 @@ function toFloat($value): float
 
 function normalizePlate(string $plate): string
 {
+    static $cache = [];
+    if (isset($cache[$plate])) {
+        return $cache[$plate];
+    }
     $p = mb_strtolower(trim($plate), 'UTF-8');
     $p = preg_replace('/[\s\-]+/u', '', $p) ?? $p;
-    return $p;
+    return $cache[$plate] = $p;
 }
 
 function formatCarId(string $raw): string
@@ -131,6 +145,10 @@ function extractThaiProvince(string $address): string
     if ($address === '') {
         return 'ไม่ระบุจังหวัด';
     }
+    static $addrCache = [];
+    if (isset($addrCache[$address])) {
+        return $addrCache[$address];
+    }
     static $provinces = [
         'กรุงเทพมหานคร', 'สมุทรปราการ', 'นนทบุรี', 'ปทุมธานี', 'พระนครศรีอยุธยา',
         'อ่างทอง', 'ลพบุรี', 'สิงห์บุรี', 'ชัยนาท', 'สระบุรี',
@@ -151,24 +169,46 @@ function extractThaiProvince(string $address): string
     ];
 
     if (strpos($address, 'กรุงเทพ') !== false || strpos($address, 'กทม') !== false) {
-        return 'กรุงเทพมหานคร';
+        return $addrCache[$address] = 'กรุงเทพมหานคร';
     }
     foreach ($provinces as $prov) {
         if (strpos($address, $prov) !== false) {
-            return $prov;
+            return $addrCache[$address] = $prov;
         }
     }
-    return 'อื่นๆ / ไม่ระบุ';
+    return $addrCache[$address] = 'อื่นๆ / ไม่ระบุ';
 }
 
 try {
     $tz = new DateTimeZone('Asia/Bangkok');
-    $db = DatabaseClient::fromConfig(dirname(__DIR__) . '/config.php');
 
     $range = (string)($_GET['range'] ?? 'latest_month');
     if (!in_array($range, ['latest_month', '3m', '6m', 'ytd', 'custom'], true)) {
         $range = 'latest_month';
     }
+    $forceRefresh = (string)($_GET['refresh'] ?? '') === '1';
+    $rawStartParam = trim((string)($_GET['start'] ?? ''));
+    $rawEndParam = trim((string)($_GET['end'] ?? $rawStartParam));
+
+    // ตรวจสอบ Server-Side Cache ก่อนยิง API ภายนอก (TTL 3 นาที, ล้างอัตโนมัติเมื่อนำเข้า CSV ใหม่)
+    $cacheKey = 'fuel_v1|' . $range . '|' . ($range === 'custom' ? ($rawStartParam . '|' . $rawEndParam) : '');
+    if (!$forceRefresh) {
+        $cached = FuelCache::get($cacheKey, 180);
+        if ($cached !== null) {
+            header('Cache-Control: private, max-age=60');
+            header('ETag: ' . $cached['etag']);
+            header('X-Cache: HIT');
+            $ifNoneMatch = trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''));
+            if ($ifNoneMatch !== '' && $ifNoneMatch === $cached['etag']) {
+                http_response_code(304);
+                exit;
+            }
+            echo $cached['body'];
+            exit;
+        }
+    }
+
+    $db = DatabaseClient::fromConfig(dirname(__DIR__) . '/config.php');
 
     $txnDateCol = DatabaseClient::col('วันที่ทำรายการ');
     $latestRow = $db->select('ser_fleet_card', [
@@ -252,7 +292,8 @@ try {
     $endDate = $endDt->format('Y-m-d');
     $totalDays = (int)$startDt->diff($endDt)->days + 1;
 
-    // 1) ดึงข้อมูล ser_fleet_card ในช่วงเวลาที่เลือก
+    // 1) เตรียมช่วงเวลาทั้งหมด (หลัก + เปรียบเทียบก่อนหน้า + ฐานเลขไมล์ 45 วัน + เปรียบเทียบ 3 เดือน)
+    //    แล้วรวมยิงแบบขนาน (Parallel) โดยไม่ดึงช่วงวันที่ซ้ำซ้อนกัน
     $fleetSelect = implode(',', [
         'id',
         '"วันที่ทำรายการ"',
@@ -275,33 +316,6 @@ try {
         '"หลักฐานใบเสร็จ"',
     ]);
 
-    $fleetRows = $db->selectAll('ser_fleet_card', [
-        'select' => $fleetSelect,
-        $txnDateCol => [
-            'gte.' . $startDate,
-            'lte.' . $endDate,
-        ],
-        'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
-    ], 1000, 15);
-
-    // 2) ดึงยอดเปรียบเทียบช่วงก่อนหน้า
-    $prevAmount = 0.0;
-    $prevLiters = 0.0;
-    if ($prevStartDt && $prevEndDt) {
-        $prevRows = $db->selectAll('ser_fleet_card', [
-            'select' => '"จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร"',
-            $txnDateCol => [
-                'gte.' . $prevStartDt->format('Y-m-d'),
-                'lte.' . $prevEndDt->format('Y-m-d'),
-            ],
-        ], 1000, 10);
-        foreach ($prevRows as $pr) {
-            $prevAmount += toFloat($pr['จำนวนเงินรวมภาษีมูลค่'] ?? 0);
-            $prevLiters += toFloat($pr['จำนวนลิตร'] ?? 0);
-        }
-    }
-
-    // 3) ดึงข้อมูล ser_plans ในช่วงเวลาเดียวกัน (รวม CAR ID)
     $planStartCol = DatabaseClient::col('วันที่แพลนงาน (เริ่ม)');
     $planSelect = implode(',', [
         'id',
@@ -319,14 +333,219 @@ try {
         '"เวลาเช็คเอาท์"',
     ]);
 
-    $planRows = $db->selectAll('ser_plans', [
-        'select' => $planSelect,
-        $planStartCol => [
-            'gte.' . $startDate . 'T00:00:00',
-            'lte.' . $endDate . 'T23:59:59',
+    $odoLookbackStart = $startDt->modify('-45 days')->format('Y-m-d');
+    $odoLookbackEnd = $startDt->modify('-1 day')->format('Y-m-d');
+
+    $cmpEndMonth = $endDt->modify('first day of this month');
+    $cmpMonthKeys = [
+        $cmpEndMonth->modify('-2 months')->format('Y-m'),
+        $cmpEndMonth->modify('-1 month')->format('Y-m'),
+        $cmpEndMonth->format('Y-m'),
+    ];
+    $cmpStartDt = $cmpEndMonth->modify('-2 months');
+    $cmpEndDt = $cmpEndMonth->modify('last day of this month');
+    $cmpMonthSet = array_flip($cmpMonthKeys);
+    $cmpStartStr = $cmpStartDt->format('Y-m-d');
+    $cmpEndStr = $cmpEndDt->format('Y-m-d');
+    $needExtraCmp = ($startDt > $cmpStartDt);
+
+    $parallelJobs = [
+        'fleet_main' => [
+            'table' => 'ser_fleet_card',
+            'query' => [
+                'select' => $fleetSelect,
+                $txnDateCol => [
+                    'gte.' . $startDate,
+                    'lte.' . $endDate,
+                ],
+                'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
+            ],
+            'pageSize' => 1000,
+            'maxPages' => 15,
         ],
-        'order' => $planStartCol . '.asc,id.asc',
-    ], 1000, 20);
+        'plans_main' => [
+            'table' => 'ser_plans',
+            'query' => [
+                'select' => $planSelect,
+                $planStartCol => [
+                    'gte.' . $startDate . 'T00:00:00',
+                    'lte.' . $endDate . 'T23:59:59',
+                ],
+                'order' => $planStartCol . '.asc,id.asc',
+            ],
+            'pageSize' => 1000,
+            'maxPages' => 20,
+        ],
+    ];
+
+    $prevStartStr = $prevStartDt ? $prevStartDt->format('Y-m-d') : '';
+    $prevEndStr = $prevEndDt ? $prevEndDt->format('Y-m-d') : '';
+    $prevCoveredByCmpBefore = false;
+
+    if ($needExtraCmp) {
+        $beforeEndStr = $startDt->modify('-1 day')->format('Y-m-d');
+        $parallelJobs['fleet_cmp_before'] = [
+            'table' => 'ser_fleet_card',
+            'query' => [
+                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","วงเงินบัตรต่อเดือน-บา","จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร","เลขกิโลเมตร"',
+                $txnDateCol => [
+                    'gte.' . $cmpStartStr,
+                    'lte.' . $beforeEndStr,
+                ],
+                'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
+            ],
+            'pageSize' => 1000,
+            'maxPages' => 10,
+        ];
+        $parallelJobs['fleet_cmp_odo'] = [
+            'table' => 'ser_fleet_card',
+            'query' => [
+                'select' => '"วันที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
+                $txnDateCol => [
+                    'gte.' . $cmpStartDt->modify('-45 days')->format('Y-m-d'),
+                    'lte.' . $cmpStartDt->modify('-1 day')->format('Y-m-d'),
+                ],
+                'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
+            ],
+            'pageSize' => 1000,
+            'maxPages' => 5,
+        ];
+        $parallelJobs['plans_cmp_before'] = [
+            'table' => 'ser_plans',
+            'query' => [
+                'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1"',
+                $planStartCol => [
+                    'gte.' . $cmpStartStr . 'T00:00:00',
+                    'lte.' . $beforeEndStr . 'T23:59:59',
+                ],
+            ],
+            'pageSize' => 1000,
+            'maxPages' => 15,
+        ];
+
+        // กรณี custom range สิ้นสุดกลางเดือน ให้ดึงช่วงท้ายเดือนของ 3M เพิ่มเฉพาะส่วนที่ยังไม่ครอบคลุม
+        if ($endDate < $cmpEndStr) {
+            $afterStartStr = $endDt->modify('+1 day')->format('Y-m-d');
+            $parallelJobs['fleet_cmp_after'] = [
+                'table' => 'ser_fleet_card',
+                'query' => [
+                    'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","วงเงินบัตรต่อเดือน-บา","จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร","เลขกิโลเมตร"',
+                    $txnDateCol => [
+                        'gte.' . $afterStartStr,
+                        'lte.' . $cmpEndStr,
+                    ],
+                    'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
+                ],
+                'pageSize' => 1000,
+                'maxPages' => 5,
+            ];
+            $parallelJobs['plans_cmp_after'] = [
+                'table' => 'ser_plans',
+                'query' => [
+                    'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1"',
+                    $planStartCol => [
+                        'gte.' . $afterStartStr . 'T00:00:00',
+                        'lte.' . $cmpEndStr . 'T23:59:59',
+                    ],
+                ],
+                'pageSize' => 1000,
+                'maxPages' => 5,
+            ];
+        }
+
+        if ($prevStartDt && $prevEndDt && $prevStartStr >= $cmpStartStr && $prevEndStr <= $beforeEndStr) {
+            $prevCoveredByCmpBefore = true;
+        } elseif ($prevStartDt && $prevEndDt) {
+            $parallelJobs['fleet_prev'] = [
+                'table' => 'ser_fleet_card',
+                'query' => [
+                    'select' => '"จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร"',
+                    $txnDateCol => [
+                        'gte.' . $prevStartStr,
+                        'lte.' . $prevEndStr,
+                    ],
+                ],
+                'pageSize' => 1000,
+                'maxPages' => 10,
+            ];
+        }
+    } else {
+        $parallelJobs['fleet_odo'] = [
+            'table' => 'ser_fleet_card',
+            'query' => [
+                'select' => '"วันที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
+                $txnDateCol => [
+                    'gte.' . $odoLookbackStart,
+                    'lte.' . $odoLookbackEnd,
+                ],
+                'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
+            ],
+            'pageSize' => 1000,
+            'maxPages' => 5,
+        ];
+        if ($prevStartDt && $prevEndDt) {
+            $parallelJobs['fleet_prev'] = [
+                'table' => 'ser_fleet_card',
+                'query' => [
+                    'select' => '"จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร"',
+                    $txnDateCol => [
+                        'gte.' . $prevStartStr,
+                        'lte.' . $prevEndStr,
+                    ],
+                ],
+                'pageSize' => 1000,
+                'maxPages' => 10,
+            ];
+        }
+    }
+
+    $fetched = $db->selectAllParallel($parallelJobs);
+
+    $fleetRows = $fetched['fleet_main'] ?? [];
+    $planRows = $fetched['plans_main'] ?? [];
+
+    // 2) คำนวณยอดเปรียบเทียบช่วงก่อนหน้า และฐานเลขกิโลเมตรโดยไม่ต้องยิง query ซ้ำ
+    $prevAmount = 0.0;
+    $prevLiters = 0.0;
+    if ($prevCoveredByCmpBefore) {
+        foreach ($fetched['fleet_cmp_before'] ?? [] as $pr) {
+            $d = substr(cleanStr($pr['วันที่ทำรายการ'] ?? ''), 0, 10);
+            if ($d >= $prevStartStr && $d <= $prevEndStr) {
+                $prevAmount += toFloat($pr['จำนวนเงินรวมภาษีมูลค่'] ?? 0);
+                $prevLiters += toFloat($pr['จำนวนลิตร'] ?? 0);
+            }
+        }
+    } elseif ($prevStartDt && $prevEndDt) {
+        foreach ($fetched['fleet_prev'] ?? [] as $pr) {
+            $prevAmount += toFloat($pr['จำนวนเงินรวมภาษีมูลค่'] ?? 0);
+            $prevLiters += toFloat($pr['จำนวนลิตร'] ?? 0);
+        }
+    }
+
+    if ($needExtraCmp) {
+        $fleetCmpBefore = $fetched['fleet_cmp_before'] ?? [];
+        $fleetCmpOdo = $fetched['fleet_cmp_odo'] ?? [];
+        $fleetCmpAfter = $fetched['fleet_cmp_after'] ?? [];
+        $plansCmpBefore = $fetched['plans_cmp_before'] ?? [];
+        $plansCmpAfter = $fetched['plans_cmp_after'] ?? [];
+
+        $odoSeedRows = [];
+        foreach (array_merge($fleetCmpOdo, $fleetCmpBefore) as $osRow) {
+            $d = substr(cleanStr($osRow['วันที่ทำรายการ'] ?? ''), 0, 10);
+            if ($d >= $odoLookbackStart && $d <= $odoLookbackEnd) {
+                $odoSeedRows[] = $osRow;
+            }
+        }
+
+        $cmpFleetRows = array_merge($fleetCmpBefore, $fleetRows, $fleetCmpAfter);
+        $cmpOdoSeedRows = $fleetCmpOdo;
+        $cmpPlanRows = array_merge($plansCmpBefore, $planRows, $plansCmpAfter);
+    } else {
+        $odoSeedRows = $fetched['fleet_odo'] ?? [];
+        $cmpFleetRows = $fleetRows;
+        $cmpOdoSeedRows = $odoSeedRows;
+        $cmpPlanRows = $planRows;
+    }
 
     // วิเคราะห์ข้อมูล ser_plans รายรถ รายเดือน รายสาขา และ Pivot สาขา x รถ
     $planByVehicle = [];
@@ -429,9 +648,13 @@ try {
         }
     }
 
-    $resolveVehicleMeta = static function (string $pKey) use ($planByVehicle): array {
+    $vehicleMetaCache = [];
+    $resolveVehicleMeta = static function (string $pKey) use (&$planByVehicle, &$vehicleMetaCache): array {
+        if (isset($vehicleMetaCache[$pKey])) {
+            return $vehicleMetaCache[$pKey];
+        }
         if (!isset($planByVehicle[$pKey])) {
-            return [
+            return $vehicleMetaCache[$pKey] = [
                 'car_id' => '-',
                 'branch' => 'ไม่ระบุ (ไม่มีแผนงาน)',
                 'driver' => '-',
@@ -452,7 +675,7 @@ try {
             arsort($info['drivers']);
             $driver = (string)array_key_first($info['drivers']);
         }
-        return [
+        return $vehicleMetaCache[$pKey] = [
             'car_id' => $info['car_id'] !== '' ? $info['car_id'] : '-',
             'branch' => $branch,
             'driver' => $driver,
@@ -523,17 +746,7 @@ try {
     $provincePivotCounts = []; // [province][pKey] => count
     $lastOdoByVehicle = [];
 
-    // ดึงเลขกิโลเมตรล่าสุดก่อนวันเริ่มต้น (ย้อนหลัง 45 วัน) เพื่อใช้เป็นฐานคำนวณระยะทางตั้งแต่ถังแรกของช่วง
-    $odoLookbackStart = $startDt->modify('-45 days')->format('Y-m-d');
-    $odoLookbackEnd = $startDt->modify('-1 day')->format('Y-m-d');
-    $odoSeedRows = $db->selectAll('ser_fleet_card', [
-        'select' => '"วันที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
-        $txnDateCol => [
-            'gte.' . $odoLookbackStart,
-            'lte.' . $odoLookbackEnd,
-        ],
-        'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
-    ], 1000, 5);
+    // ใช้ฐานเลขกิโลเมตรก่อนวันเริ่มต้นที่ดึงไว้แบบขนานด้านบน
     foreach ($odoSeedRows as $os) {
         $odoVal = (int)round(toFloat($os['เลขกิโลเมตร'] ?? 0));
         $pkSeed = normalizePlate(cleanStr($os['ทะเบียนรถ'] ?? ''));
@@ -1089,50 +1302,8 @@ try {
 
     // =========================================================================
     // เปรียบเทียบรายเดือนย้อนหลัง 3 เดือน (Month-by-Month 3M Comparison)
+    // ใช้ข้อมูล $cmpFleetRows / $cmpOdoSeedRows / $cmpPlanRows ที่ดึงแบบขนานไว้แล้ว
     // =========================================================================
-    $cmpEndMonth = $endDt->modify('first day of this month');
-    $cmpMonthKeys = [
-        $cmpEndMonth->modify('-2 months')->format('Y-m'),
-        $cmpEndMonth->modify('-1 month')->format('Y-m'),
-        $cmpEndMonth->format('Y-m'),
-    ];
-    $cmpStartDt = $cmpEndMonth->modify('-2 months');
-    $cmpEndDt = $cmpEndMonth->modify('last day of this month');
-    $cmpMonthSet = array_flip($cmpMonthKeys);
-
-    // ถ้าช่วงหลักยังไม่ครอบคลุม 3 เดือน ให้ดึงข้อมูลเบาๆ เพิ่มเฉพาะ 3 เดือนนั้น
-    if ($startDt > $cmpStartDt) {
-        $cmpFleetRows = $db->selectAll('ser_fleet_card', [
-            'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","วงเงินบัตรต่อเดือน-บา","จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร","เลขกิโลเมตร"',
-            $txnDateCol => [
-                'gte.' . $cmpStartDt->format('Y-m-d'),
-                'lte.' . $cmpEndDt->format('Y-m-d'),
-            ],
-            'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
-        ], 1000, 10);
-
-        $cmpOdoSeedRows = $db->selectAll('ser_fleet_card', [
-            'select' => '"วันที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
-            $txnDateCol => [
-                'gte.' . $cmpStartDt->modify('-45 days')->format('Y-m-d'),
-                'lte.' . $cmpStartDt->modify('-1 day')->format('Y-m-d'),
-            ],
-            'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
-        ], 1000, 5);
-
-        $cmpPlanRows = $db->selectAll('ser_plans', [
-            'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1"',
-            $planStartCol => [
-                'gte.' . $cmpStartDt->format('Y-m-d') . 'T00:00:00',
-                'lte.' . $cmpEndDt->format('Y-m-d') . 'T23:59:59',
-            ],
-        ], 1000, 15);
-    } else {
-        $cmpFleetRows = $fleetRows;
-        $cmpOdoSeedRows = $odoSeedRows;
-        $cmpPlanRows = $planRows;
-    }
-
     $cmpLastOdo = [];
     foreach ($cmpOdoSeedRows as $os) {
         $ov = (int)round(toFloat($os['เลขกิโลเมตร'] ?? 0));
@@ -1383,7 +1554,12 @@ try {
     }
     usort($cmpByVehicleOut, static fn(array $a, array $b): int => $b['total_3m_amount'] <=> $a['total_3m_amount']);
 
-    echo json_encode([
+    $topVehiclesChart = array_map(static function (array $v): array {
+        unset($v['recent_txns'], $v['recent_jobs']);
+        return $v;
+    }, array_slice($vehiclesOut, 0, 12));
+
+    $jsonPayload = json_encode([
         'ok' => true,
         'meta' => [
             'tables' => ['ser_fleet_card', 'ser_plans'],
@@ -1439,7 +1615,7 @@ try {
             'trend_monthly' => $trendMonthly,
             'by_fuel_type' => $fuelTypeChart,
             'by_branch' => $branchesChart,
-            'top_vehicles' => array_slice($vehiclesOut, 0, 12),
+            'top_vehicles' => $topVehiclesChart,
             'top_stations' => array_slice($stationsChart, 0, 10),
         ],
         'comparison_3m' => [
@@ -1455,8 +1631,17 @@ try {
         ],
         'rows' => array_reverse($txnsOut),
     ], JSON_UNESCAPED_UNICODE);
+
+    if ($jsonPayload !== false) {
+        $etag = FuelCache::set($cacheKey, $jsonPayload);
+        header('Cache-Control: private, max-age=60');
+        header('ETag: ' . $etag);
+        header('X-Cache: MISS');
+        echo $jsonPayload;
+    }
 } catch (Throwable $e) {
     http_response_code(500);
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
     echo json_encode([
         'ok' => false,
         'error' => $e->getMessage(),

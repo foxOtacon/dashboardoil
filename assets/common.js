@@ -10,6 +10,13 @@ window.FuelApp = (() => {
     data: null,
   };
 
+  const CACHE_PREFIX = 'fuel_api_cache_v1:';
+  const CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
+  const numberFormatters = new Map();
+  const thaiDateCache = new Map();
+  const THAI_MONTHS = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+  let activeAbortController = null;
+
   function escapeHtml(str) {
     return String(str ?? '')
       .replace(/&/g, '&amp;')
@@ -21,10 +28,15 @@ window.FuelApp = (() => {
 
   function formatNumber(n, decimals = 0) {
     const val = Number(n) || 0;
-    return new Intl.NumberFormat('th-TH', {
-      minimumFractionDigits: decimals,
-      maximumFractionDigits: decimals,
-    }).format(val);
+    let fmt = numberFormatters.get(decimals);
+    if (!fmt) {
+      fmt = new Intl.NumberFormat('th-TH', {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+      });
+      numberFormatters.set(decimals, fmt);
+    }
+    return fmt.format(val);
   }
 
   function formatBaht(n, decimals = 0) {
@@ -33,14 +45,74 @@ window.FuelApp = (() => {
 
   function formatThaiDate(isoDate) {
     if (!isoDate || isoDate.length < 10) return '-';
-    const [y, m, d] = isoDate.slice(0, 10).split('-').map(Number);
-    const months = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
-    return `${d} ${months[(m || 1) - 1]} ${y + 543}`;
+    const key = isoDate.slice(0, 10);
+    const cached = thaiDateCache.get(key);
+    if (cached !== undefined) return cached;
+    const [y, m, d] = key.split('-').map(Number);
+    const formatted = `${d} ${THAI_MONTHS[(m || 1) - 1]} ${y + 543}`;
+    if (thaiDateCache.size > 500) thaiDateCache.clear();
+    thaiDateCache.set(key, formatted);
+    return formatted;
+  }
+
+  function debounce(fn, delay = 180) {
+    let timer = null;
+    return function debounced(...args) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn.apply(this, args);
+      }, delay);
+    };
+  }
+
+  function clearFuelCache() {
+    try {
+      const toRemove = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith(CACHE_PREFIX)) toRemove.push(k);
+      }
+      toRemove.forEach((k) => sessionStorage.removeItem(k));
+    } catch (_) {
+      // ignore storage quota/privacy errors
+    }
+  }
+
+  function readClientCache(queryKey) {
+    try {
+      const raw = sessionStorage.getItem(CACHE_PREFIX + queryKey);
+      if (!raw) return null;
+      const entry = JSON.parse(raw);
+      if (!entry || !entry.ts || !entry.data || (Date.now() - entry.ts) > CACHE_TTL_MS) {
+        sessionStorage.removeItem(CACHE_PREFIX + queryKey);
+        return null;
+      }
+      return entry.data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function writeClientCache(queryKey, data) {
+    try {
+      sessionStorage.setItem(CACHE_PREFIX + queryKey, JSON.stringify({ ts: Date.now(), data }));
+    } catch (_) {
+      // If sessionStorage is full (e.g. very large ytd payload), clear old entries and retry once
+      clearFuelCache();
+      try {
+        sessionStorage.setItem(CACHE_PREFIX + queryKey, JSON.stringify({ ts: Date.now(), data }));
+      } catch (__) {
+        // skip client cache for oversized payload
+      }
+    }
   }
 
   function setLoading(isLoading) {
     const bar = $('loadingBar');
     if (bar) bar.classList.toggle('show', isLoading);
+    const mainEl = document.querySelector('main');
+    if (mainEl) mainEl.classList.toggle('is-loading', isLoading);
     const btn = $('refreshBtn');
     if (btn) {
       btn.classList.toggle('spinning', isLoading);
@@ -95,12 +167,35 @@ window.FuelApp = (() => {
     }
   }
 
-  async function fetchFuelData() {
+  async function fetchFuelData(options = {}) {
+    const forceRefresh = Boolean(options && options.forceRefresh);
+    const queryStr = buildRangeQuery();
+
+    if (!forceRefresh) {
+      const cached = readClientCache(queryStr);
+      if (cached) {
+        showError('');
+        sharedState.data = cached;
+        updateHeader(cached.meta);
+        return cached;
+      }
+    } else {
+      clearFuelCache();
+    }
+
+    if (activeAbortController) {
+      activeAbortController.abort();
+    }
+    const controller = new AbortController();
+    activeAbortController = controller;
+
     setLoading(true);
     showError('');
     try {
-      const res = await fetch(`api/fuel.php?${buildRangeQuery()}`, {
+      const url = `api/fuel.php?${queryStr}${forceRefresh ? '&refresh=1' : ''}`;
+      const res = await fetch(url, {
         headers: { Accept: 'application/json' },
+        signal: controller.signal,
       });
       const rawText = await res.text();
       let json = null;
@@ -113,13 +208,20 @@ window.FuelApp = (() => {
         throw new Error(json.error || `HTTP ${res.status}`);
       }
       sharedState.data = json;
+      writeClientCache(queryStr, json);
       updateHeader(json.meta);
       return json;
     } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return null;
+      }
       showError(`ไม่สามารถโหลดข้อมูลได้: ${err.message}`);
       return null;
     } finally {
-      setLoading(false);
+      if (activeAbortController === controller) {
+        activeAbortController = null;
+        setLoading(false);
+      }
     }
   }
 
@@ -212,7 +314,7 @@ window.FuelApp = (() => {
       onReload();
     });
 
-    $('refreshBtn')?.addEventListener('click', () => onReload());
+    $('refreshBtn')?.addEventListener('click', () => onReload({ forceRefresh: true }));
 
     // Initial load
     onReload();
@@ -274,6 +376,8 @@ window.FuelApp = (() => {
     formatNumber,
     formatBaht,
     formatThaiDate,
+    debounce,
+    clearFuelCache,
     fetchFuelData,
     openModal,
     closeModal,

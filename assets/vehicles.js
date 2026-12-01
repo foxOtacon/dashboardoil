@@ -2,7 +2,7 @@
   'use strict';
 
   const {
-    $, escapeHtml, formatNumber, formatBaht, formatThaiDate,
+    $, escapeHtml, formatNumber, formatBaht, formatThaiDate, debounce,
     fetchFuelData, openModal, initShell, limitStatusBadge, flagBadges,
     heatClass, gradeKmlClient, gradeBpkClient,
   } = window.FuelApp;
@@ -259,7 +259,7 @@
       if (state.limitFilter === 'poor_eff' && v.kml_grade !== 'poor' && v.bpk_grade !== 'poor') return false;
       if (state.limitFilter === 'no_plan' && v.plans > 0) return false;
       if (q) {
-        const hay = `${v.car_id} ${v.plate} ${v.driver} ${v.branch} ${v.card_no}`.toLowerCase();
+        const hay = v._searchText || `${v.car_id} ${v.plate} ${v.driver} ${v.branch} ${v.card_no}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -340,13 +340,6 @@
         <td class="text-center">${totalBpk !== null ? formatNumber(totalBpk, 2) : '-'}</td>
       </tr>
     `;
-
-    tbody.querySelectorAll('tr[data-idx]').forEach((tr) => {
-      tr.addEventListener('click', () => {
-        const v = state.filteredVehicles[Number(tr.dataset.idx)];
-        if (v) openVehicleDetail(v);
-      });
-    });
   }
 
   function renderMonthlyView() {
@@ -531,9 +524,14 @@
     URL.revokeObjectURL(url);
   }
 
-  async function loadPage() {
-    const data = await fetchFuelData();
+  async function loadPage(options) {
+    const data = await fetchFuelData(options);
     if (!data) return;
+    (data.vehicles || []).forEach((v) => {
+      if (v._searchText === undefined) {
+        v._searchText = `${v.car_id} ${v.plate} ${v.driver} ${v.branch} ${v.card_no}`.toLowerCase();
+      }
+    });
     state.data = data;
     renderKpis(data);
     renderLimitCompareChart(data);
@@ -543,6 +541,13 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    $('vehiclesTableBody')?.addEventListener('click', (e) => {
+      const tr = e.target.closest('tr[data-idx]');
+      if (!tr) return;
+      const v = state.filteredVehicles[Number(tr.dataset.idx)];
+      if (v) openVehicleDetail(v);
+    });
+
     const params = new URLSearchParams(window.location.search);
     const initFilter = params.get('filter');
     if (initFilter && ['over_limit', 'exceeded', 'poor_eff', 'no_plan'].includes(initFilter)) {
@@ -566,9 +571,10 @@
       });
     });
 
+    const debouncedRender = debounce(() => renderActiveView(), 180);
     $('vehSearchInput').addEventListener('input', (e) => {
       state.search = e.target.value;
-      renderActiveView();
+      debouncedRender();
     });
     $('vehPlateFilter').addEventListener('change', (e) => {
       state.plateFilter = e.target.value;

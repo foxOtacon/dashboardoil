@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const { $, escapeHtml, formatNumber, formatBaht, formatThaiDate } = window.FuelApp;
+  const { $, escapeHtml, formatNumber, formatBaht, formatThaiDate, debounce, clearFuelCache } = window.FuelApp;
 
   const state = {
     mode: 'file', // 'file' | 'paste'
@@ -10,6 +10,7 @@
     preview: null,
     pvFilter: 'all', // 'all' | 'new' | 'dup'
     pvSearch: '',
+    pvRenderLimit: 200,
     busy: false,
   };
 
@@ -173,7 +174,10 @@
       return;
     }
 
-    tbody.innerHTML = rows.map((r) => {
+    const visibleRows = rows.slice(0, state.pvRenderLimit);
+    const hasMore = rows.length > visibleRows.length;
+
+    tbody.innerHTML = visibleRows.map((r) => {
       let badgeHtml = '<span class="badge completed">ใหม่</span>';
       if (r.is_duplicate) {
         badgeHtml = r.dup_source === 'file'
@@ -199,7 +203,22 @@
           <td class="text-right tabular-nums">${r.odometer > 0 ? formatNumber(r.odometer) : '<span class="text-slate-400">0</span>'}</td>
         </tr>
       `;
-    }).join('');
+    }).join('') + (hasMore ? `
+      <tr>
+        <td colspan="9" class="text-center py-3 bg-slate-50/80">
+          <button type="button" id="pvLoadMoreBtn" class="px-4 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer">
+            แสดงเพิ่มอีก 200 แถว (เหลืออีก ${formatNumber(rows.length - visibleRows.length)} แถว)
+          </button>
+        </td>
+      </tr>
+    ` : '');
+
+    if (hasMore) {
+      $('pvLoadMoreBtn')?.addEventListener('click', () => {
+        state.pvRenderLimit += 200;
+        renderPreviewTable();
+      });
+    }
   }
 
   function updateConfirmButtonLabel() {
@@ -230,6 +249,10 @@
       const json = await res.json();
       if (!res.ok || !json.ok) {
         throw new Error(json.error || `HTTP ${res.status}`);
+      }
+
+      if (json.inserted > 0 && typeof clearFuelCache === 'function') {
+        clearFuelCache();
       }
 
       $('importSuccessTitle').textContent = json.message || 'นำเข้าข้อมูลสำเร็จ';
@@ -348,13 +371,16 @@
     document.querySelectorAll('.pv-filter-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.pvFilter = btn.dataset.filter;
+        state.pvRenderLimit = 200;
         document.querySelectorAll('.pv-filter-tab').forEach((b) => b.classList.toggle('active', b === btn));
         renderPreviewTable();
       });
     });
+    const debouncedPvRender = debounce(() => renderPreviewTable(), 180);
     $('pvSearchInput')?.addEventListener('input', (e) => {
       state.pvSearch = e.target.value;
-      renderPreviewTable();
+      state.pvRenderLimit = 200;
+      debouncedPvRender();
     });
     $('pvDupCardBtn')?.addEventListener('click', () => {
       state.pvFilter = 'dup';

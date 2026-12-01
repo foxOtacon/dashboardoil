@@ -2,7 +2,7 @@
   'use strict';
 
   const {
-    $, escapeHtml, formatNumber, formatBaht, formatThaiDate,
+    $, escapeHtml, formatNumber, formatBaht, formatThaiDate, debounce,
     fetchFuelData, openModal, initShell, flagBadges,
   } = window.FuelApp;
 
@@ -143,7 +143,7 @@
       if (state.branch && r.branch !== state.branch) return false;
       if (state.fuel && r.fuel_category !== state.fuel) return false;
       if (q) {
-        const hay = `${r.plate} ${r.driver} ${r.branch} ${r.station} ${r.tax_invoice} ${r.card_no} ${r.fuel_type}`.toLowerCase();
+        const hay = r._searchText || `${r.plate} ${r.driver} ${r.branch} ${r.station} ${r.tax_invoice} ${r.card_no} ${r.fuel_type}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -208,13 +208,6 @@
           </td>
         </tr>
       `).join('');
-
-      tbody.querySelectorAll('tr[data-idx]').forEach((tr) => {
-        tr.addEventListener('click', () => {
-          const item = state.filtered[Number(tr.dataset.idx)];
-          if (item) openTxnModal(item);
-        });
-      });
     }
 
     const from = total === 0 ? 0 : startIdx + 1;
@@ -247,9 +240,14 @@
     URL.revokeObjectURL(url);
   }
 
-  async function loadPage() {
-    const data = await fetchFuelData();
+  async function loadPage(options) {
+    const data = await fetchFuelData(options);
     if (!data) return;
+    (data.rows || []).forEach((r) => {
+      if (r._searchText === undefined) {
+        r._searchText = `${r.plate} ${r.driver} ${r.branch} ${r.station} ${r.tax_invoice} ${r.card_no} ${r.fuel_type}`.toLowerCase();
+      }
+    });
     state.data = data;
     populateFilters(data.filters);
     updateTabCounts(data.rows || []);
@@ -257,6 +255,13 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    $('txnsTableBody')?.addEventListener('click', (e) => {
+      const tr = e.target.closest('tr[data-idx]');
+      if (!tr) return;
+      const item = state.filtered[Number(tr.dataset.idx)];
+      if (item) openTxnModal(item);
+    });
+
     const params = new URLSearchParams(window.location.search);
     const initTab = params.get('tab');
     if (initTab && ['all', 'flagged', 'same_day_repeat', 'missing_odometer', 'no_plan_on_day'].includes(initTab)) {
@@ -274,9 +279,10 @@
       });
     });
 
+    const debouncedApply = debounce(() => applyFilters(), 180);
     $('txnSearchInput').addEventListener('input', (e) => {
       state.search = e.target.value;
-      applyFilters();
+      debouncedApply();
     });
     $('txnBranchFilter').addEventListener('change', (e) => {
       state.branch = e.target.value;

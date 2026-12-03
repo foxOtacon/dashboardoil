@@ -191,7 +191,7 @@ try {
     $rawEndParam = trim((string)($_GET['end'] ?? $rawStartParam));
 
     // ตรวจสอบ Server-Side Cache ก่อนยิง API ภายนอก (TTL 3 นาที, ล้างอัตโนมัติเมื่อนำเข้า CSV ใหม่)
-    $cacheKey = 'fuel_v5|' . $range . '|' . ($range === 'custom' ? ($rawStartParam . '|' . $rawEndParam) : '');
+    $cacheKey = 'fuel_v6|' . $range . '|' . ($range === 'custom' ? ($rawStartParam . '|' . $rawEndParam) : '');
     if (!$forceRefresh) {
         $cached = FuelCache::get($cacheKey, 180);
         if ($cached !== null) {
@@ -329,8 +329,7 @@ try {
         '"พนักงานบริการ1"',
         '"พนักงานบริการ2"',
         '"สาขา"',
-        '"เวลาเช็คอิน"',
-        '"เวลาเช็คเอาท์"',
+        '"รีพอร์ต"',
     ]);
 
     $odoLookbackStart = $startDt->modify('-45 days')->format('Y-m-d');
@@ -413,7 +412,7 @@ try {
         $parallelJobs['plans_cmp_before'] = [
             'table' => 'ser_plans',
             'query' => [
-                'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1","เวลาเช็คเอาท์"',
+                'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1","รีพอร์ต"',
                 $planStartCol => [
                     'gte.' . $cmpStartStr . 'T00:00:00',
                     'lte.' . $beforeEndStr . 'T23:59:59',
@@ -442,7 +441,7 @@ try {
             $parallelJobs['plans_cmp_after'] = [
                 'table' => 'ser_plans',
                 'query' => [
-                    'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1","เวลาเช็คเอาท์"',
+                    'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1","รีพอร์ต"',
                     $planStartCol => [
                         'gte.' . $afterStartStr . 'T00:00:00',
                         'lte.' . $cmpEndStr . 'T23:59:59',
@@ -567,8 +566,8 @@ try {
         $branchClean = $branch !== '' ? $branch : 'ไม่ระบุ';
         $staff1 = cleanStr($p['พนักงานบริการ1'] ?? '');
         $staff2 = cleanStr($p['พนักงานบริการ2'] ?? '');
-        $checkOut = cleanStr($p['เวลาเช็คเอาท์'] ?? '');
-        $isCompleted = $checkOut !== '';
+        $reportVal = cleanStr($p['รีพอร์ต'] ?? '');
+        $isCompleted = ($reportVal !== '' && $reportVal !== '-');
 
         $totalPlansAll++;
         if ($isCompleted) {
@@ -1371,7 +1370,8 @@ try {
         if (!isset($cmpMonthSet[$pm])) {
             continue;
         }
-        $isCmpCompleted = cleanStr($p['เวลาเช็คเอาท์'] ?? '') !== '';
+        $cmpReportVal = cleanStr($p['รีพอร์ต'] ?? '');
+        $isCmpCompleted = ($cmpReportVal !== '' && $cmpReportVal !== '-');
         $cmpPlansByMonth[$pm] = ($cmpPlansByMonth[$pm] ?? 0) + 1;
         if ($isCmpCompleted) {
             $cmpCompletedByMonth[$pm] = ($cmpCompletedByMonth[$pm] ?? 0) + 1;

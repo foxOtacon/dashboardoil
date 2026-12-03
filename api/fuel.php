@@ -179,6 +179,208 @@ function extractThaiProvince(string $address): string
     return $addrCache[$address] = 'อื่นๆ / ไม่ระบุ';
 }
 
+function normalizeTimeForSort(string $raw): string
+{
+    $s = trim($raw);
+    if ($s === '') {
+        return '00:00:00';
+    }
+    if (preg_match('/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/', $s, $m)) {
+        return sprintf('%02d:%02d:%02d', (int)$m[1], (int)$m[2], isset($m[3]) ? (int)$m[3] : 0);
+    }
+    return $s;
+}
+
+function nextMonthKey(string $ym): string
+{
+    $dt = DateTimeImmutable::createFromFormat('!Y-m-d', $ym . '-01');
+    return $dt ? $dt->modify('+1 month')->format('Y-m') : '';
+}
+
+function lastDayOfMonth(string $ym): string
+{
+    $dt = DateTimeImmutable::createFromFormat('!Y-m-d', $ym . '-01');
+    return $dt ? $dt->modify('last day of this month')->format('Y-m-d') : '';
+}
+
+/**
+ * เรียงรายการเติมน้ำมันของรถ 1 คันตามวัน-เวลา และกรองค่าเลขไมล์ที่คีย์ผิด/กระโดดผิดปกติด้วย Median Deviation
+ *
+ * @param array<int, array{row_key:string, role:string, date:string, time:string, id:int, month:string, odo:int, amount:float, liters:float}> $txns
+ * @param int $spanMonths
+ * @return array<int, array{row_key:string, role:string, date:string, time:string, id:int, month:string, odo:int, amount:float, liters:float, odo_valid:bool}>
+ */
+function cleanAndSortVehicleOdos(array $txns, int $spanMonths): array
+{
+    usort($txns, static function (array $a, array $b): int {
+        $c = strcmp($a['date'], $b['date']);
+        if ($c !== 0) {
+            return $c;
+        }
+        $c = strcmp($a['time'], $b['time']);
+        if ($c !== 0) {
+            return $c;
+        }
+        return $a['id'] <=> $b['id'];
+    });
+
+    $pos = [];
+    foreach ($txns as $t) {
+        if ($t['odo'] > 0) {
+            $pos[] = $t['odo'];
+        }
+    }
+
+    $median = null;
+    $posCount = count($pos);
+    if ($posCount >= 3) {
+        sort($pos);
+        $mid = intdiv($posCount, 2);
+        $median = ($posCount % 2 === 1)
+            ? (float)$pos[$mid]
+            : ($pos[$mid - 1] + $pos[$mid]) / 2.0;
+    }
+
+    $maxDev = max(12000, $spanMonths * 2500);
+    foreach ($txns as $idx => $t) {
+        $valid = ($t['odo'] > 0);
+        if ($valid && $median !== null && abs($t['odo'] - $median) > $maxDev) {
+            $valid = false;
+        }
+        $txns[$idx]['odo_valid'] = $valid;
+    }
+    return $txns;
+}
+
+/**
+ * คำนวณระยะทางและอัตราสิ้นเปลืองรายเดือนของรถ 1 คัน:
+ *   ระยะทางเดือน M = เลขไมล์(บิลแรกที่ไมล์ถูกต้องของเดือน M+1) - เลขไมล์(บิลแรกที่ไมล์ถูกต้องของเดือน M)
+ *   - ใช้ทุกบิลตั้งแต่บิลแรกที่ไมล์ถูกต้องของเดือน M จนจบเดือน M (รวม VAT)
+ *   - กรณีไม่มีบิลเดือน M+1 หรือช่วงที่เลือกยังไม่จบเดือน M: Fallback เป็น
+ *     เลขไมล์(บิลสุดท้ายที่ถูกต้องในเดือน M) - เลขไมล์(บิลแรกที่ถูกต้องในเดือน M)
+ *     และรวมลิตร/เงินเฉพาะบิลตั้งแต่บิลแรกที่ถูกต้องจนถึงก่อนบิลสุดท้ายของเดือน M
+ *
+ * @param array<int, array{row_key:string, role:string, date:string, time:string, id:int, month:string, odo:int, amount:float, liters:float, odo_valid:bool}> $cleanedTxns
+ * @param array<string, mixed> $targetMonthSet
+ * @param string $rangeEndDate
+ * @return array<string, array{valid_km:float, valid_km_liters:float, valid_km_cost:float, km_per_liter:?float, baht_per_km:?float, distance_mode:string}>
+ */
+function computeVehicleMonthlyEfficiency(array $cleanedTxns, array $targetMonthSet, string $rangeEndDate): array
+{
+    $mainByMonth = [];
+    $firstValidMainByMonth = [];
+    $firstValidNextByMonth = [];
+
+    foreach ($cleanedTxns as $t) {
+        $m = $t['month'];
+        if ($m === '') {
+            continue;
+        }
+        if ($t['role'] === 'main') {
+            $idx = count($mainByMonth[$m] ?? []);
+            $mainByMonth[$m][] = $t;
+            if ($t['odo_valid'] && !isset($firstValidMainByMonth[$m])) {
+                $firstValidMainByMonth[$m] = ['idx' => $idx, 'odo' => $t['odo']];
+            }
+        } elseif ($t['role'] === 'next') {
+            if ($t['odo_valid'] && !isset($firstValidNextByMonth[$m])) {
+                $firstValidNextByMonth[$m] = ['odo' => $t['odo']];
+            }
+        }
+    }
+
+    $result = [];
+    foreach (array_keys($targetMonthSet) as $m) {
+        if (empty($mainByMonth[$m])) {
+            continue;
+        }
+        $mList = $mainByMonth[$m];
+        $start = $firstValidMainByMonth[$m] ?? null;
+
+        $dist = 0.0;
+        $effLiters = 0.0;
+        $effCost = 0.0;
+        $mode = 'none';
+
+        if ($start !== null) {
+            $monthLastDay = lastDayOfMonth($m);
+            $canUseNextMonth = ($monthLastDay !== '' && $rangeEndDate >= $monthLastDay);
+            $nextM = nextMonthKey($m);
+            $nextFirst = null;
+            if ($canUseNextMonth && $nextM !== '') {
+                $nextFirst = $firstValidMainByMonth[$nextM] ?? $firstValidNextByMonth[$nextM] ?? null;
+            }
+
+            if (
+                $nextFirst !== null &&
+                $nextFirst['odo'] > $start['odo'] &&
+                ($nextFirst['odo'] - $start['odo']) <= 15000
+            ) {
+                $mode = 'next_month';
+                $dist = (float)($nextFirst['odo'] - $start['odo']);
+                for ($i = $start['idx']; $i < count($mList); $i++) {
+                    $effLiters += $mList[$i]['liters'];
+                    $effCost += $mList[$i]['amount'];
+                }
+            } else {
+                // Fallback สำหรับเดือนปัจจุบันที่ยังไม่มีบิลเดือนถัดไป หรือช่วง custom ที่ไม่เต็มเดือน
+                $endIdx = -1;
+                $endOdo = 0;
+                for ($i = count($mList) - 1; $i > $start['idx']; $i--) {
+                    if (
+                        $mList[$i]['odo_valid'] &&
+                        $mList[$i]['odo'] > $start['odo'] &&
+                        ($mList[$i]['odo'] - $start['odo']) <= 15000
+                    ) {
+                        $endIdx = $i;
+                        $endOdo = $mList[$i]['odo'];
+                        break;
+                    }
+                }
+                if ($endIdx > $start['idx']) {
+                    $mode = 'same_month_fallback';
+                    $dist = (float)($endOdo - $start['odo']);
+                    for ($i = $start['idx']; $i < $endIdx; $i++) {
+                        $effLiters += $mList[$i]['liters'];
+                        $effCost += $mList[$i]['amount'];
+                    }
+                }
+            }
+        }
+
+        $kml = null;
+        $bpk = null;
+        if ($dist >= 50.0 && $effLiters > 0.0) {
+            $rawKml = $dist / $effLiters;
+            if ($rawKml >= 2.0 && $rawKml <= 35.0) {
+                $kml = round($rawKml, 2);
+                $bpk = round($effCost / $dist, 2);
+            } else {
+                $dist = 0.0;
+                $effLiters = 0.0;
+                $effCost = 0.0;
+                $mode = 'none';
+            }
+        } else {
+            $dist = 0.0;
+            $effLiters = 0.0;
+            $effCost = 0.0;
+            $mode = 'none';
+        }
+
+        $result[$m] = [
+            'valid_km' => $dist,
+            'valid_km_liters' => $effLiters,
+            'valid_km_cost' => $effCost,
+            'km_per_liter' => $kml,
+            'baht_per_km' => $bpk,
+            'distance_mode' => $mode,
+        ];
+    }
+
+    return $result;
+}
+
 try {
     $tz = new DateTimeZone('Asia/Bangkok');
 
@@ -191,7 +393,7 @@ try {
     $rawEndParam = trim((string)($_GET['end'] ?? $rawStartParam));
 
     // ตรวจสอบ Server-Side Cache ก่อนยิง API ภายนอก (TTL 3 นาที, ล้างอัตโนมัติเมื่อนำเข้า CSV ใหม่)
-    $cacheKey = 'fuel_v6|' . $range . '|' . ($range === 'custom' ? ($rawStartParam . '|' . $rawEndParam) : '');
+    $cacheKey = 'fuel_v7|' . $range . '|' . ($range === 'custom' ? ($rawStartParam . '|' . $rawEndParam) : '');
     if (!$forceRefresh) {
         $cached = FuelCache::get($cacheKey, 180);
         if ($cached !== null) {
@@ -399,7 +601,7 @@ try {
         $parallelJobs['fleet_cmp_odo'] = [
             'table' => 'ser_fleet_card',
             'query' => [
-                'select' => '"วันที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
+                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
                 $txnDateCol => [
                     'gte.' . $cmpStartDt->modify('-45 days')->format('Y-m-d'),
                     'lte.' . $cmpStartDt->modify('-1 day')->format('Y-m-d'),
@@ -472,7 +674,7 @@ try {
         $parallelJobs['fleet_odo'] = [
             'table' => 'ser_fleet_card',
             'query' => [
-                'select' => '"วันที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
+                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
                 $txnDateCol => [
                     'gte.' . $odoLookbackStart,
                     'lte.' . $odoLookbackEnd,
@@ -498,10 +700,33 @@ try {
         }
     }
 
+    // ดึงบิลของเดือนถัดไปจาก $endDt แบบขนาน (เฉพาะเมื่อมีข้อมูลในเดือนถัดไปจริง) เพื่อใช้คำนวณ:
+    // ระยะทางเดือน M = เลขกิโลเมตร(บิลแรกเดือน M+1) - เลขกิโลเมตร(บิลแรกเดือน M)
+    $nextMonthStartDt = $endDt->modify('first day of next month');
+    $nextMonthEndDt = $nextMonthStartDt->modify('last day of this month');
+    $lookaheadStart = $nextMonthStartDt->format('Y-m-d');
+    $lookaheadEnd = $nextMonthEndDt->format('Y-m-d');
+    if ($lookaheadStart <= $latestDataDateStr) {
+        $parallelJobs['fleet_next_month'] = [
+            'table' => 'ser_fleet_card',
+            'query' => [
+                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
+                $txnDateCol => [
+                    'gte.' . $lookaheadStart,
+                    'lte.' . $lookaheadEnd,
+                ],
+                'order' => $txnDateCol . '.asc,"เวลาที่ทำรายการ".asc,id.asc',
+            ],
+            'pageSize' => 1000,
+            'maxPages' => 5,
+        ];
+    }
+
     $fetched = $db->selectAllParallel($parallelJobs);
 
     $fleetRows = $fetched['fleet_main'] ?? [];
     $planRows = $fetched['plans_main'] ?? [];
+    $fleetNextMonthRows = $fetched['fleet_next_month'] ?? [];
 
     // 2) คำนวณยอดเปรียบเทียบช่วงก่อนหน้า และฐานเลขกิโลเมตรโดยไม่ต้องยิง query ซ้ำ
     $prevAmount = 0.0;
@@ -769,13 +994,75 @@ try {
     $provincePivotCounts = []; // [province][pKey] => count
     $lastOdoByVehicle = [];
 
-    // ใช้ฐานเลขกิโลเมตรก่อนวันเริ่มต้นที่ดึงไว้แบบขนานด้านบน
-    foreach ($odoSeedRows as $os) {
-        $odoVal = (int)round(toFloat($os['เลขกิโลเมตร'] ?? 0));
+    // เตรียมข้อมูลเลขกิโลเมตรแยกตามทะเบียนรถ (ฐานย้อนหลัง + ช่วงหลัก + บิลเดือนถัดไป)
+    // เพื่อกรองเลขไมล์คีย์ผิด และคำนวณระยะทางรายเดือนแบบ "บิลแรกเดือนถัดไป - บิลแรกเดือนนี้"
+    $mainOdoRawByPlate = [];
+    foreach ($odoSeedRows as $sIdx => $os) {
         $pkSeed = normalizePlate(cleanStr($os['ทะเบียนรถ'] ?? ''));
-        if ($odoVal > 0 && $pkSeed !== '') {
-            $lastOdoByVehicle[$pkSeed] = $odoVal;
+        if ($pkSeed === '') {
+            continue;
         }
+        $dSeed = substr(cleanStr($os['วันที่ทำรายการ'] ?? ''), 0, 10);
+        $mainOdoRawByPlate[$pkSeed][] = [
+            'row_key' => 'seed:' . $sIdx,
+            'role' => 'seed',
+            'date' => $dSeed,
+            'time' => normalizeTimeForSort(cleanStr($os['เวลาที่ทำรายการ'] ?? '')),
+            'id' => (int)($os['id'] ?? $sIdx),
+            'month' => strlen($dSeed) >= 7 ? substr($dSeed, 0, 7) : '',
+            'odo' => (int)round(toFloat($os['เลขกิโลเมตร'] ?? 0)),
+            'amount' => 0.0,
+            'liters' => 0.0,
+        ];
+    }
+    foreach ($fleetRows as $fIdx => $fr) {
+        $plRaw = cleanStr($fr['ทะเบียนรถ'] ?? '');
+        $pkMain = $plRaw !== '' ? normalizePlate($plRaw) : '__unknown__';
+        $dMain = substr(cleanStr($fr['วันที่ทำรายการ'] ?? ''), 0, 10);
+        $mainOdoRawByPlate[$pkMain][] = [
+            'row_key' => 'main:' . $fIdx,
+            'role' => 'main',
+            'date' => $dMain,
+            'time' => normalizeTimeForSort(cleanStr($fr['เวลาที่ทำรายการ'] ?? '')),
+            'id' => (int)($fr['id'] ?? $fIdx),
+            'month' => strlen($dMain) >= 7 ? substr($dMain, 0, 7) : '',
+            'odo' => (int)round(toFloat($fr['เลขกิโลเมตร'] ?? 0)),
+            'amount' => toFloat($fr['จำนวนเงินรวมภาษีมูลค่'] ?? 0),
+            'liters' => toFloat($fr['จำนวนลิตร'] ?? 0),
+        ];
+    }
+    foreach ($fleetNextMonthRows as $nIdx => $nr) {
+        $pkNext = normalizePlate(cleanStr($nr['ทะเบียนรถ'] ?? ''));
+        if ($pkNext === '') {
+            continue;
+        }
+        $dNext = substr(cleanStr($nr['วันที่ทำรายการ'] ?? ''), 0, 10);
+        $mainOdoRawByPlate[$pkNext][] = [
+            'row_key' => 'next:' . $nIdx,
+            'role' => 'next',
+            'date' => $dNext,
+            'time' => normalizeTimeForSort(cleanStr($nr['เวลาที่ทำรายการ'] ?? '')),
+            'id' => (int)($nr['id'] ?? $nIdx),
+            'month' => strlen($dNext) >= 7 ? substr($dNext, 0, 7) : '',
+            'odo' => (int)round(toFloat($nr['เลขกิโลเมตร'] ?? 0)),
+            'amount' => 0.0,
+            'liters' => 0.0,
+        ];
+    }
+
+    $mainOdoValidByRowKey = [];
+    $mainMonthlyEffByPlate = [];
+    $mainSpanMonths = max(1, count($monthlyMap)) + 2;
+    foreach ($mainOdoRawByPlate as $pkOdo => $rawList) {
+        $cleanedList = cleanAndSortVehicleOdos($rawList, $mainSpanMonths);
+        foreach ($cleanedList as $item) {
+            if ($item['role'] === 'seed' && $item['odo_valid']) {
+                $lastOdoByVehicle[$pkOdo] = $item['odo'];
+            } elseif ($item['role'] === 'main') {
+                $mainOdoValidByRowKey[$item['row_key']] = $item['odo_valid'];
+            }
+        }
+        $mainMonthlyEffByPlate[$pkOdo] = computeVehicleMonthlyEfficiency($cleanedList, $monthlyMap, $endDate);
     }
 
     $fleetValidKm = 0.0;
@@ -788,7 +1075,7 @@ try {
 
     $txnsOut = [];
 
-    foreach ($fleetRows as $r) {
+    foreach ($fleetRows as $fIdx => $r) {
         $id = (int)($r['id'] ?? 0);
         $txnDate = substr(cleanStr($r['วันที่ทำรายการ'] ?? ''), 0, 10);
         $txnTime = cleanStr($r['เวลาที่ทำรายการ'] ?? '');
@@ -884,30 +1171,26 @@ try {
             $vehicleMonthlyMap[$vmKey]['monthly_limit'] = $monthlyLimit;
         }
 
-        // คำนวณระยะทางจากเลขกิโลเมตรครั้งก่อนของรถคันเดียวกัน
+        // คำนวณระยะทางเพิ่มรายบิล (delta_km สำหรับหน้ารายการเติมน้ำมัน)
+        // ป้องกันเลขไมล์คีย์ผิด/ติดลบไม่ให้ทับค่าฐาน $lastOdoByVehicle
         $deltaKm = null;
+        $isOdoValid = !empty($mainOdoValidByRowKey['main:' . $fIdx]);
         if ($odometer > 0) {
-            if (isset($lastOdoByVehicle[$pKey])) {
-                $diff = $odometer - $lastOdoByVehicle[$pKey];
-                if ($diff > 0 && $diff <= 3000) {
-                    $deltaKm = $diff;
-                    if ($liters > 0) {
-                        $vehiclesMap[$pKey]['valid_km'] += $diff;
-                        $vehiclesMap[$pKey]['valid_km_liters'] += $liters;
-                        $vehiclesMap[$pKey]['valid_km_cost'] += $amount;
-                        $fleetValidKm += $diff;
-                        $fleetValidLiters += $liters;
-                        $fleetValidCost += $amount;
-                        if ($txnMonth !== '') {
-                            $vehicleMonthlyMap[$vmKey]['valid_km'] += $diff;
-                            $vehicleMonthlyMap[$vmKey]['valid_km_liters'] += $liters;
-                            $vehicleMonthlyMap[$vmKey]['valid_km_cost'] += $amount;
-                        }
+            if ($isOdoValid) {
+                if (isset($lastOdoByVehicle[$pKey])) {
+                    $diff = $odometer - $lastOdoByVehicle[$pKey];
+                    if ($diff > 0 && $diff <= 3000) {
+                        $deltaKm = $diff;
+                        $lastOdoByVehicle[$pKey] = $odometer;
+                    } elseif ($diff === 0) {
+                        // เติมซ้ำที่เลขไมล์เดิม ไม่เปลี่ยนฐาน
                     }
+                    // กรณี diff < 0 หรือ diff > 3000: ไม่ทับ $lastOdoByVehicle เพื่อไม่ให้กระทบการคำนวณบิลถัดไป
+                } else {
+                    $lastOdoByVehicle[$pKey] = $odometer;
                 }
+                $vehiclesMap[$pKey]['last_odometer'] = $odometer;
             }
-            $lastOdoByVehicle[$pKey] = $odometer;
-            $vehiclesMap[$pKey]['last_odometer'] = $odometer;
         } else {
             $vehiclesMap[$pKey]['missing_odo_count']++;
             $missingOdoTxns++;
@@ -1054,6 +1337,25 @@ try {
         ];
     }
 
+    // นำผลลัพธ์ระยะทางและอัตราสิ้นเปลืองรายเดือน (บิลแรกเดือนถัดไป - บิลแรกเดือนนี้) มาผูกเข้ากับรายเดือน, รายคัน และภาพรวมฟลีท
+    foreach ($vehicleMonthlyMap as $vmKey => $vm) {
+        $eff = $mainMonthlyEffByPlate[$vm['plate_key']][$vm['month']] ?? null;
+        if ($eff !== null && $eff['valid_km'] > 0) {
+            $vehicleMonthlyMap[$vmKey]['valid_km'] = $eff['valid_km'];
+            $vehicleMonthlyMap[$vmKey]['valid_km_liters'] = $eff['valid_km_liters'];
+            $vehicleMonthlyMap[$vmKey]['valid_km_cost'] = $eff['valid_km_cost'];
+            $vehicleMonthlyMap[$vmKey]['distance_mode'] = $eff['distance_mode'];
+            if (isset($vehiclesMap[$vm['plate_key']])) {
+                $vehiclesMap[$vm['plate_key']]['valid_km'] += $eff['valid_km'];
+                $vehiclesMap[$vm['plate_key']]['valid_km_liters'] += $eff['valid_km_liters'];
+                $vehiclesMap[$vm['plate_key']]['valid_km_cost'] += $eff['valid_km_cost'];
+            }
+            $fleetValidKm += $eff['valid_km'];
+            $fleetValidLiters += $eff['valid_km_liters'];
+            $fleetValidCost += $eff['valid_km_cost'];
+        }
+    }
+
     // ทะเบียนรถที่ตัดออกจากตารางสรุป (รายคัน / รายเดือน / Pivot)
     $excludedSummaryPlates = array_flip(array_map('normalizePlate', [
         'กพ5673',
@@ -1158,6 +1460,8 @@ try {
             'kml_grade' => gradeKmPerLiter($kmPerLiter),
             'bpk_grade' => gradeBahtPerKm($bahtPerKm),
             'valid_km' => (int)round($v['valid_km']),
+            'valid_km_liters' => round($v['valid_km_liters'], 3),
+            'valid_km_cost' => round($v['valid_km_cost'], 2),
             'last_odometer' => $v['last_odometer'],
             'missing_odo_count' => $v['missing_odo_count'],
             'same_day_repeat_count' => $v['same_day_repeat_count'],
@@ -1202,6 +1506,9 @@ try {
             'liters' => round($vm['liters'], 2),
             'txns' => $vm['txns'],
             'distance_km' => (int)round($vm['valid_km']),
+            'valid_km_liters' => round($vm['valid_km_liters'], 3),
+            'valid_km_cost' => round($vm['valid_km_cost'], 2),
+            'distance_mode' => $vm['distance_mode'] ?? 'none',
             'avg_price' => $avgPrice,
             'cost_per_plan' => $costPerPlan,
             'km_per_liter' => $kml,
@@ -1348,17 +1655,8 @@ try {
 
     // =========================================================================
     // เปรียบเทียบรายเดือนย้อนหลัง 3 เดือน (Month-by-Month 3M Comparison)
-    // ใช้ข้อมูล $cmpFleetRows / $cmpOdoSeedRows / $cmpPlanRows ที่ดึงแบบขนานไว้แล้ว
+    // ใช้ข้อมูล $cmpFleetRows / $cmpOdoSeedRows / $fleetNextMonthRows / $cmpPlanRows ที่ดึงแบบขนานไว้แล้ว
     // =========================================================================
-    $cmpLastOdo = [];
-    foreach ($cmpOdoSeedRows as $os) {
-        $ov = (int)round(toFloat($os['เลขกิโลเมตร'] ?? 0));
-        $pk = normalizePlate(cleanStr($os['ทะเบียนรถ'] ?? ''));
-        if ($ov > 0 && $pk !== '') {
-            $cmpLastOdo[$pk] = $ov;
-        }
-    }
-
     $cmpPlansByMonth = [];
     $cmpCompletedByMonth = [];
     $cmpPlansByVehMonth = [];
@@ -1427,6 +1725,70 @@ try {
         '5กฮ6260',
     ]));
 
+    $cmpOdoRawByPlate = [];
+    foreach ($cmpOdoSeedRows as $sIdx => $os) {
+        $pkSeed = normalizePlate(cleanStr($os['ทะเบียนรถ'] ?? ''));
+        if ($pkSeed === '' || isset($excludedCmp3mPlates[$pkSeed])) {
+            continue;
+        }
+        $dSeed = substr(cleanStr($os['วันที่ทำรายการ'] ?? ''), 0, 10);
+        $cmpOdoRawByPlate[$pkSeed][] = [
+            'row_key' => 'cmp_seed:' . $sIdx,
+            'role' => 'seed',
+            'date' => $dSeed,
+            'time' => normalizeTimeForSort(cleanStr($os['เวลาที่ทำรายการ'] ?? '')),
+            'id' => (int)($os['id'] ?? $sIdx),
+            'month' => strlen($dSeed) >= 7 ? substr($dSeed, 0, 7) : '',
+            'odo' => (int)round(toFloat($os['เลขกิโลเมตร'] ?? 0)),
+            'amount' => 0.0,
+            'liters' => 0.0,
+        ];
+    }
+    foreach ($cmpFleetRows as $cIdx => $r) {
+        $plRaw = cleanStr($r['ทะเบียนรถ'] ?? '');
+        $pk = $plRaw !== '' ? normalizePlate($plRaw) : '__unknown__';
+        if (isset($excludedCmp3mPlates[$pk])) {
+            continue;
+        }
+        $d = substr(cleanStr($r['วันที่ทำรายการ'] ?? ''), 0, 10);
+        $mk = strlen($d) >= 7 ? substr($d, 0, 7) : '';
+        $cmpOdoRawByPlate[$pk][] = [
+            'row_key' => 'cmp_main:' . $cIdx,
+            'role' => 'main',
+            'date' => $d,
+            'time' => normalizeTimeForSort(cleanStr($r['เวลาที่ทำรายการ'] ?? '')),
+            'id' => (int)($r['id'] ?? $cIdx),
+            'month' => $mk,
+            'odo' => (int)round(toFloat($r['เลขกิโลเมตร'] ?? 0)),
+            'amount' => toFloat($r['จำนวนเงินรวมภาษีมูลค่'] ?? 0),
+            'liters' => toFloat($r['จำนวนลิตร'] ?? 0),
+        ];
+    }
+    foreach ($fleetNextMonthRows as $nIdx => $nr) {
+        $pkNext = normalizePlate(cleanStr($nr['ทะเบียนรถ'] ?? ''));
+        if ($pkNext === '' || isset($excludedCmp3mPlates[$pkNext])) {
+            continue;
+        }
+        $dNext = substr(cleanStr($nr['วันที่ทำรายการ'] ?? ''), 0, 10);
+        $cmpOdoRawByPlate[$pkNext][] = [
+            'row_key' => 'cmp_next:' . $nIdx,
+            'role' => 'next',
+            'date' => $dNext,
+            'time' => normalizeTimeForSort(cleanStr($nr['เวลาที่ทำรายการ'] ?? '')),
+            'id' => (int)($nr['id'] ?? $nIdx),
+            'month' => strlen($dNext) >= 7 ? substr($dNext, 0, 7) : '',
+            'odo' => (int)round(toFloat($nr['เลขกิโลเมตร'] ?? 0)),
+            'amount' => 0.0,
+            'liters' => 0.0,
+        ];
+    }
+
+    $cmpEffByPlate = [];
+    foreach ($cmpOdoRawByPlate as $pkCmp => $rawList) {
+        $cleanedList = cleanAndSortVehicleOdos($rawList, 5);
+        $cmpEffByPlate[$pkCmp] = computeVehicleMonthlyEfficiency($cleanedList, $cmpMonthSet, $cmpEndStr);
+    }
+
     $cmpVehMap = [];
     foreach ($cmpFleetRows as $r) {
         $d = substr(cleanStr($r['วันที่ทำรายการ'] ?? ''), 0, 10);
@@ -1437,35 +1799,17 @@ try {
         if (isset($excludedCmp3mPlates[$pk])) {
             continue;
         }
-        $amt = toFloat($r['จำนวนเงินรวมภาษีมูลค่'] ?? 0);
-        $lit = toFloat($r['จำนวนลิตร'] ?? 0);
-        $lim = toFloat($r['วงเงินบัตรต่อเดือน-บา'] ?? 0);
-        $odo = (int)round(toFloat($r['เลขกิโลเมตร'] ?? 0));
-
-        $dkm = 0;
-        if ($odo > 0) {
-            if (isset($cmpLastOdo[$pk])) {
-                $diff = $odo - $cmpLastOdo[$pk];
-                if ($diff > 0 && $diff <= 3000) {
-                    $dkm = $diff;
-                }
-            }
-            $cmpLastOdo[$pk] = $odo;
-        }
-
         if (!isset($cmpMonthSet[$mk])) {
             continue;
         }
+        $amt = toFloat($r['จำนวนเงินรวมภาษีมูลค่'] ?? 0);
+        $lit = toFloat($r['จำนวนลิตร'] ?? 0);
+        $lim = toFloat($r['วงเงินบัตรต่อเดือน-บา'] ?? 0);
 
         $cmpMonthsData[$mk]['amount'] += $amt;
         $cmpMonthsData[$mk]['liters'] += $lit;
         $cmpMonthsData[$mk]['txns']++;
         $cmpMonthsData[$mk]['vehicles_set'][$pk] = true;
-        if ($dkm > 0 && $lit > 0) {
-            $cmpMonthsData[$mk]['valid_km'] += $dkm;
-            $cmpMonthsData[$mk]['valid_liters'] += $lit;
-            $cmpMonthsData[$mk]['valid_cost'] += $amt;
-        }
 
         if (!isset($cmpVehMap[$pk])) {
             $metaInfo = $cmpVehMeta[$pk] ?? null;
@@ -1510,10 +1854,20 @@ try {
         $cmpVehMap[$pk]['months'][$mk]['amount'] += $amt;
         $cmpVehMap[$pk]['months'][$mk]['liters'] += $lit;
         $cmpVehMap[$pk]['months'][$mk]['txns']++;
-        if ($dkm > 0 && $lit > 0) {
-            $cmpVehMap[$pk]['months'][$mk]['valid_km'] += $dkm;
-            $cmpVehMap[$pk]['months'][$mk]['valid_liters'] += $lit;
-            $cmpVehMap[$pk]['months'][$mk]['valid_cost'] += $amt;
+    }
+
+    // ผูกผลลัพธ์ระยะทางและอัตราสิ้นเปลืองรายเดือนเข้ากับ $cmpVehMap และ $cmpMonthsData
+    foreach ($cmpVehMap as $pk => $v) {
+        foreach ($cmpMonthKeys as $mk) {
+            $eff = $cmpEffByPlate[$pk][$mk] ?? null;
+            if ($eff !== null && $eff['valid_km'] > 0) {
+                $cmpVehMap[$pk]['months'][$mk]['valid_km'] = $eff['valid_km'];
+                $cmpVehMap[$pk]['months'][$mk]['valid_liters'] = $eff['valid_km_liters'];
+                $cmpVehMap[$pk]['months'][$mk]['valid_cost'] = $eff['valid_km_cost'];
+                $cmpMonthsData[$mk]['valid_km'] += $eff['valid_km'];
+                $cmpMonthsData[$mk]['valid_liters'] += $eff['valid_km_liters'];
+                $cmpMonthsData[$mk]['valid_cost'] += $eff['valid_km_cost'];
+            }
         }
     }
 

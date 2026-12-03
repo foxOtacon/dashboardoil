@@ -299,8 +299,8 @@
       sumKm += v.valid_km;
       if (v.km_per_liter && v.valid_km > 0) {
         sumKmlWeightedKm += v.valid_km;
-        sumKmlWeightedLiters += v.valid_km / v.km_per_liter;
-        sumBpkWeightedCost += v.valid_km * v.baht_per_km;
+        sumKmlWeightedLiters += (v.valid_km_liters > 0 ? v.valid_km_liters : v.valid_km / v.km_per_liter);
+        sumBpkWeightedCost += (v.valid_km_cost > 0 ? v.valid_km_cost : v.valid_km * v.baht_per_km);
       }
 
       return `
@@ -393,8 +393,8 @@
       sumKm += r.distance_km;
       if (r.km_per_liter && r.distance_km > 0) {
         wKm += r.distance_km;
-        wLiters += r.distance_km / r.km_per_liter;
-        wCost += r.distance_km * r.baht_per_km;
+        wLiters += (r.valid_km_liters > 0 ? r.valid_km_liters : r.distance_km / r.km_per_liter);
+        wCost += (r.valid_km_cost > 0 ? r.valid_km_cost : r.distance_km * r.baht_per_km);
       }
       return `
         <tr>

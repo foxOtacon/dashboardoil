@@ -192,7 +192,7 @@
     const metric = pageState.topVehMetric;
     let list = [...(data.vehicles || [])];
     if (metric === 'cost_per_plan') {
-      list = list.filter((v) => v.cost_per_plan !== null && v.plans >= 2);
+      list = list.filter((v) => v.cost_per_plan !== null && (v.completed_plans || 0) >= 2);
       list.sort((a, b) => (b.cost_per_plan || 0) - (a.cost_per_plan || 0));
     } else {
       list.sort((a, b) => (b[metric] || 0) - (a[metric] || 0));
@@ -209,7 +209,16 @@
     pageState.charts.topVehicles = new Chart(ctx, {
       type: 'bar',
       data: {
-        labels: top.map((v) => `${v.plate} (${v.branch === 'ไม่ระบุ (ไม่มีแผนงาน)' ? 'ไม่มีแผน' : v.branch})`),
+        labels: top.map((v) => {
+          if (v.branch === 'ไม่ระบุ (ไม่มีแผนงาน)') {
+            if (v.driver && v.driver !== '-' && v.plate.includes(`(${v.driver})`)) {
+              return v.plate;
+            }
+            const suffix = v.driver && v.driver !== '-' ? v.driver : 'ไม่มีแผน';
+            return `${v.plate} (${suffix})`;
+          }
+          return `${v.plate} (${v.branch})`;
+        }),
         datasets: [{
           label: metric === 'total_amount' ? 'ค่าน้ำมัน (บาท)' : metric === 'total_liters' ? 'ปริมาณ (ลิตร)' : 'ต้นทุนต่อแผนงาน (บาท/งาน)',
           data: top.map((v) => v[metric] || 0),
@@ -228,7 +237,7 @@
               label: (ctxItem) => {
                 const v = top[ctxItem.dataIndex];
                 if (metric === 'total_liters') return `${formatNumber(v.total_liters, 1)} ลิตร (${formatBaht(v.total_amount, 0)})`;
-                if (metric === 'cost_per_plan') return `${formatBaht(v.cost_per_plan, 0)}/งาน (${formatNumber(v.plans)} งาน · รวม ${formatBaht(v.total_amount, 0)})`;
+                if (metric === 'cost_per_plan') return `${formatBaht(v.cost_per_plan, 0)}/งาน (เสร็จ ${formatNumber(v.completed_plans || 0)}/${formatNumber(v.plans)} งาน · รวม ${formatBaht(v.total_amount, 0)})`;
                 return `${formatBaht(v.total_amount, 0)} (${formatNumber(v.total_liters, 1)} ลิตร · ${formatNumber(v.plans)} งาน)`;
               },
             },
@@ -272,8 +281,8 @@
               label: (ctxItem) => {
                 const item = items[ctxItem.dataIndex];
                 if (isBranch) {
-                  const cp = item.cost_per_plan !== null ? ` · ${formatBaht(item.cost_per_plan, 0)}/งาน` : '';
-                  return `${formatBaht(item.amount, 0)} (${formatNumber(item.vehicles)} คัน · ${formatNumber(item.plans)} งาน${cp})`;
+                  const cp = item.cost_per_plan !== null ? ` · ${formatBaht(item.cost_per_plan, 0)}/งานเสร็จ` : '';
+                  return `${formatBaht(item.amount, 0)} (${formatNumber(item.vehicles)} คัน · เสร็จ ${formatNumber(item.completed_plans ?? item.plans)}/${formatNumber(item.plans)} งาน${cp})`;
                 }
                 return `${formatBaht(item.amount, 0)} (${formatNumber(item.txns)} ครั้ง · ${formatNumber(item.liters, 1)} ลิตร)`;
               },
@@ -398,7 +407,7 @@
     $('cmp3mFullHead').innerHTML = `
       <tr>
         <th rowspan="2" class="r3m-sticky-1 min-w-[82px]">สาขา</th>
-        <th rowspan="2" class="r3m-sticky-2 min-w-[92px]">ทะเบียนรถ</th>
+        <th rowspan="2" class="r3m-sticky-2 min-w-[160px]">ทะเบียนรถ</th>
         <th rowspan="2" class="r3m-sticky-3 min-w-[105px]">วงเงินบัตร/เดือน</th>
         ${keysDesc.map((mk) => `<th colspan="2" class="bg-slate-600 text-white border-slate-500">${escapeHtml(mk)}</th>`).join('')}
         <th colspan="3" class="bg-blue-700 text-white border-blue-600">ระยะทางที่วิ่งได้ (กม.)</th>
@@ -432,7 +441,10 @@
       return `
         <tr>
           <td class="r3m-sticky-1 font-semibold text-slate-700">${escapeHtml(v.branch === 'ไม่ระบุ (ไม่มีแผนงาน)' ? 'ไม่ระบุ' : v.branch)}</td>
-          <td class="r3m-sticky-2 font-bold text-slate-900">${escapeHtml(v.plate)}</td>
+          <td class="r3m-sticky-2">
+            <div class="font-bold text-slate-900">${escapeHtml(v.plate)}</div>
+            ${v.driver && v.driver !== '-' && !v.plate.includes(`(${v.driver})`) ? `<div class="text-[10.5px] font-normal text-slate-500 max-w-[148px] truncate" title="${escapeHtml(v.driver)}">${escapeHtml(v.driver)}</div>` : ''}
+          </td>
           <td class="r3m-sticky-3 text-right font-semibold text-slate-900">${v.monthly_limit > 0 ? formatNumber(v.monthly_limit, 2) : '-'}</td>
           ${mData.map((m) => `
             <td class="text-right ${m.amount > 0 ? 'text-slate-900 font-medium' : 'text-slate-300'}">${m.amount > 0 ? formatNumber(m.amount, 2) : ''}</td>
@@ -468,7 +480,7 @@
     if (!cmp || !cmp.by_vehicle?.length) return;
     const keysDesc = [...cmp.month_keys].reverse();
     const header = [
-      'สาขา', 'ทะเบียนรถ', 'วงเงินบัตรต่อเดือน',
+      'สาขา', 'ทะเบียนรถ', 'ชื่อผู้ใช้งาน/พนักงานหลัก', 'วงเงินบัตรต่อเดือน',
       ...keysDesc.flatMap((mk) => [`ค่าน้ำมัน ${mk}`, `จำนวนลิตร ${mk}`]),
       ...keysDesc.map((mk) => `ระยะทาง(กม.) ${mk}`),
       ...keysDesc.map((mk) => `บาท/ลิตร ${mk}`),
@@ -480,7 +492,7 @@
     vehicles.forEach((v) => {
       const ms = keysDesc.map((mk) => v.months[mk] || {});
       const row = [
-        v.branch, v.plate, v.monthly_limit,
+        v.branch, v.plate, v.driver || '-', v.monthly_limit,
         ...ms.flatMap((m) => [m.amount || '', m.liters || '']),
         ...ms.map((m) => m.distance_km || ''),
         ...ms.map((m) => m.avg_price ?? ''),
@@ -534,7 +546,7 @@
           <div class="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-xs">
             <div>
               <div class="text-slate-400 text-[11px]">แผนงาน / JOB</div>
-              <div class="font-semibold text-slate-800 tabular-nums">${formatNumber(m.plans)} งาน</div>
+              <div class="font-semibold text-slate-800 tabular-nums">${formatNumber(m.completed_plans ?? m.plans)}/${formatNumber(m.plans)} เสร็จ</div>
               <div class="text-rose-600 font-semibold tabular-nums">${m.cost_per_plan !== null ? `${formatNumber(m.cost_per_plan, 0)} ฿/งาน` : '-'}</div>
             </div>
             <div>
@@ -584,7 +596,7 @@
           return `<td class="${heatClass(md.bpk_grade)}">${md.baht_per_km !== null && md.baht_per_km !== undefined ? formatNumber(md.baht_per_km, 2) : '-'}</td>`;
         }
         if (metric === 'cost_per_plan') {
-          return `<td class="text-right tabular-nums font-semibold ${md.cost_per_plan ? 'text-rose-600' : 'text-slate-300'}">${md.cost_per_plan !== null && md.cost_per_plan !== undefined ? formatNumber(md.cost_per_plan, 2) : '-'}<div class="cell-sub font-normal">${formatNumber(md.plans || 0)} งาน</div></td>`;
+          return `<td class="text-right tabular-nums font-semibold ${md.cost_per_plan ? 'text-rose-600' : 'text-slate-300'}">${md.cost_per_plan !== null && md.cost_per_plan !== undefined ? formatNumber(md.cost_per_plan, 2) : '-'}<div class="cell-sub font-normal">เสร็จ ${formatNumber(md.completed_plans || 0)} งาน</div></td>`;
         }
         return `<td class="text-right tabular-nums font-medium ${md.amount > 0 ? 'text-slate-900' : 'text-slate-300'}">${md.amount > 0 ? formatNumber(md.amount, 0) : '-'}<div class="cell-sub">${md.liters > 0 ? `${formatNumber(md.liters, 0)} ล.` : ''}</div></td>`;
       }).join('');

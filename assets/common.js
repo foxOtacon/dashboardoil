@@ -10,7 +10,7 @@ window.FuelApp = (() => {
     data: null,
   };
 
-  const CACHE_PREFIX = 'fuel_api_cache_v1:';
+  const CACHE_PREFIX = 'fuel_api_cache_v5:';
   const CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
   const numberFormatters = new Map();
   const thaiDateCache = new Map();

@@ -102,6 +102,7 @@
       y: v.total_amount,
       plate: v.plate,
       branch: v.branch,
+      completed_plans: v.completed_plans || 0,
       cost_per_plan: v.cost_per_plan,
       limit_status: v.limit_status,
     }));
@@ -130,8 +131,8 @@
             callbacks: {
               label: (c) => {
                 const p = c.raw;
-                const cp = p.cost_per_plan !== null ? ` · ${formatBaht(p.cost_per_plan, 0)}/JOB` : ' · ไม่มีแผนงาน';
-                return `${p.plate} (${p.branch}): ${formatNumber(p.x)} งาน, ${formatBaht(p.y, 0)}${cp}`;
+                const cp = p.cost_per_plan !== null ? ` · ${formatBaht(p.cost_per_plan, 0)}/JOB` : ' · ไม่มีงานเสร็จ';
+                return `${p.plate} (${p.branch}): ${formatNumber(p.x)} งาน (เสร็จ ${formatNumber(p.completed_plans)}), ${formatBaht(p.y, 0)}${cp}`;
               },
             },
           },
@@ -172,7 +173,8 @@
     (data.vehicles || []).forEach((v) => {
       const opt = document.createElement('option');
       opt.value = v.plate_key;
-      opt.textContent = `${v.car_id !== '-' ? `[${v.car_id}] ` : ''}${v.plate} (${v.branch})`;
+      const driverLabel = v.driver && v.driver !== '-' && !v.plate.includes(`(${v.driver})`) ? ` · ${v.driver}` : '';
+      opt.textContent = `${v.car_id !== '-' ? `[${v.car_id}] ` : ''}${v.plate}${driverLabel} (${v.branch})`;
       pSel.appendChild(opt);
     });
     pSel.value = (data.vehicles || []).some((v) => v.plate_key === prevP) ? prevP : '';
@@ -281,6 +283,7 @@
     }
 
     let sumPlans = 0;
+    let sumCompletedPlans = 0;
     let sumAmount = 0;
     let sumLiters = 0;
     let sumKm = 0;
@@ -290,6 +293,7 @@
 
     tbody.innerHTML = rows.map((v, idx) => {
       sumPlans += v.plans;
+      sumCompletedPlans += v.completed_plans || 0;
       sumAmount += v.total_amount;
       sumLiters += v.total_liters;
       sumKm += v.valid_km;
@@ -310,7 +314,10 @@
             <div>${v.monthly_limit > 0 ? formatNumber(v.monthly_limit, 0) : '-'}</div>
             ${v.limit_pct !== null ? `<div class="cell-sub">${formatNumber(v.limit_pct, 0)}%</div>` : ''}
           </td>
-          <td class="text-right tabular-nums font-medium">${formatNumber(v.plans)}</td>
+          <td class="text-right tabular-nums">
+            <div class="font-medium">${formatNumber(v.plans)}</div>
+            <div class="cell-sub">เสร็จ ${formatNumber(v.completed_plans || 0)}</div>
+          </td>
           <td class="text-right tabular-nums font-semibold text-slate-900">${formatNumber(v.total_amount, 0)}</td>
           <td class="text-right tabular-nums">${formatNumber(v.total_liters, 2)}</td>
           <td class="text-right tabular-nums">${v.valid_km > 0 ? formatNumber(v.valid_km) : '<span class="text-slate-400">-</span>'}</td>
@@ -323,14 +330,17 @@
     }).join('');
 
     const totalAvgPrice = sumLiters > 0 ? sumAmount / sumLiters : 0;
-    const totalCostPerJob = sumPlans > 0 ? sumAmount / sumPlans : null;
+    const totalCostPerJob = sumCompletedPlans > 0 ? sumAmount / sumCompletedPlans : null;
     const totalKml = sumKmlWeightedLiters > 0 ? sumKmlWeightedKm / sumKmlWeightedLiters : null;
     const totalBpk = sumKmlWeightedKm > 0 ? sumBpkWeightedCost / sumKmlWeightedKm : null;
 
     tfoot.innerHTML = `
       <tr>
         <td colspan="3" class="text-right">รวมทั้งหมด</td>
-        <td class="text-right">${formatNumber(sumPlans)}</td>
+        <td class="text-right">
+          <div>${formatNumber(sumPlans)}</div>
+          <div class="text-[11px] font-normal text-slate-500">เสร็จ ${formatNumber(sumCompletedPlans)}</div>
+        </td>
         <td class="text-right">${formatNumber(sumAmount, 0)}</td>
         <td class="text-right">${formatNumber(sumLiters, 2)}</td>
         <td class="text-right">${sumKm > 0 ? formatNumber(sumKm) : '-'}</td>
@@ -348,7 +358,7 @@
       if (state.plateFilter && r.plate_key !== state.plateFilter) return false;
       if (state.branch && r.branch !== state.branch) return false;
       if (q) {
-        const hay = `${r.car_id} ${r.plate} ${r.month} ${r.branch}`.toLowerCase();
+        const hay = `${r.car_id} ${r.plate} ${r.driver || ''} ${r.month} ${r.branch}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -367,6 +377,7 @@
     }
 
     let sumPlans = 0;
+    let sumCompletedPlans = 0;
     let sumAmount = 0;
     let sumLiters = 0;
     let sumKm = 0;
@@ -376,6 +387,7 @@
 
     tbody.innerHTML = rows.map((r) => {
       sumPlans += r.plans;
+      sumCompletedPlans += r.completed_plans || 0;
       sumAmount += r.amount;
       sumLiters += r.liters;
       sumKm += r.distance_km;
@@ -387,10 +399,16 @@
       return `
         <tr>
           <td class="mono text-slate-600 font-medium">${escapeHtml(r.car_id || '-')}</td>
-          <td class="cell-primary">${escapeHtml(r.plate)}</td>
+          <td>
+            <div class="cell-primary">${escapeHtml(r.plate)}</div>
+            ${r.driver && r.driver !== '-' ? `<div class="cell-sub">${escapeHtml(r.driver)}</div>` : ''}
+          </td>
           <td class="mono font-semibold text-slate-700">${escapeHtml(r.month)}</td>
           <td class="text-right tabular-nums">${r.monthly_limit > 0 ? formatNumber(r.monthly_limit, 0) : '-'}</td>
-          <td class="text-right tabular-nums">${formatNumber(r.plans)}</td>
+          <td class="text-right tabular-nums">
+            <div class="font-medium">${formatNumber(r.plans)}</div>
+            <div class="cell-sub">เสร็จ ${formatNumber(r.completed_plans || 0)}</div>
+          </td>
           <td class="text-right tabular-nums font-semibold text-slate-900">${formatNumber(r.amount, 0)}</td>
           <td class="text-right tabular-nums">${formatNumber(r.liters, 2)}</td>
           <td class="text-right tabular-nums">${r.distance_km > 0 ? formatNumber(r.distance_km) : '-'}</td>
@@ -403,14 +421,17 @@
     }).join('');
 
     const totalAvgPrice = sumLiters > 0 ? sumAmount / sumLiters : 0;
-    const totalCostPerJob = sumPlans > 0 ? sumAmount / sumPlans : null;
+    const totalCostPerJob = sumCompletedPlans > 0 ? sumAmount / sumCompletedPlans : null;
     const totalKml = wLiters > 0 ? wKm / wLiters : null;
     const totalBpk = wKm > 0 ? wCost / wKm : null;
 
     tfoot.innerHTML = `
       <tr>
         <td colspan="4" class="text-right">รวมทั้งหมด</td>
-        <td class="text-right">${formatNumber(sumPlans)}</td>
+        <td class="text-right">
+          <div>${formatNumber(sumPlans)}</div>
+          <div class="text-[11px] font-normal text-slate-500">เสร็จ ${formatNumber(sumCompletedPlans)}</div>
+        </td>
         <td class="text-right">${formatNumber(sumAmount, 0)}</td>
         <td class="text-right">${formatNumber(sumLiters, 2)}</td>
         <td class="text-right">${sumKm > 0 ? formatNumber(sumKm) : '-'}</td>
@@ -447,7 +468,12 @@
         <th rowspan="2" class="text-right align-bottom border-l border-slate-200">รวมทั้งหมด</th>
       </tr>
       <tr>
-        ${cols.map((c) => `<th class="text-center pt-0.5 text-slate-800">${escapeHtml(c.plate)}</th>`).join('')}
+        ${cols.map((c) => `
+          <th class="text-center pt-0.5 text-slate-800" title="${escapeHtml(c.driver || '')}">
+            <div>${escapeHtml(c.plate)}</div>
+            ${c.driver && c.driver !== '-' && !c.plate.includes(`(${c.driver})`) ? `<div class="text-[10px] font-normal text-slate-400 max-w-[84px] truncate mx-auto">${escapeHtml(c.driver)}</div>` : ''}
+          </th>
+        `).join('')}
       </tr>
     `;
 
@@ -493,10 +519,10 @@
 
     if (state.view === 'monthly') {
       if (!state.filteredMonthly.length) return;
-      lines.push(['CAR ID', 'ทะเบียนรถยนต์', 'ประจำเดือน', 'วงเงินบัตร/เดือน', 'จำนวนงาน/เดือน', 'ค่าน้ำมัน/เดือน', 'จำนวนลิตร/เดือน', 'ระยะทาง/เดือน', 'เฉลี่ย/ลิตร', 'ค่าเฉลี่ย/JOB', 'กม./ลิตร', 'บาท/กม.'].join(','));
+      lines.push(['CAR ID', 'ทะเบียนรถยนต์', 'ชื่อผู้ใช้งาน/พนักงานหลัก', 'ประจำเดือน', 'วงเงินบัตร/เดือน', 'จำนวนงาน/เดือน', 'งานที่เสร็จ/เดือน', 'ค่าน้ำมัน/เดือน', 'จำนวนลิตร/เดือน', 'ระยะทาง/เดือน', 'เฉลี่ย/ลิตร', 'ค่าเฉลี่ย/JOB (งานเสร็จ)', 'กม./ลิตร', 'บาท/กม.'].join(','));
       state.filteredMonthly.forEach((r) => {
         lines.push([
-          r.car_id, r.plate, r.month, r.monthly_limit, r.plans, r.amount,
+          r.car_id, r.plate, r.driver || '-', r.month, r.monthly_limit, r.plans, r.completed_plans || 0, r.amount,
           r.liters, r.distance_km, r.avg_price, r.cost_per_plan ?? '',
           r.km_per_liter ?? '', r.baht_per_km ?? '',
         ].map((x) => `"${String(x).replace(/"/g, '""')}"`).join(','));
@@ -504,10 +530,10 @@
       filename = `fuel_monthly_${state.data.meta.start_date}_${state.data.meta.end_date}.csv`;
     } else {
       if (!state.filteredVehicles.length) return;
-      lines.push(['CAR ID', 'ทะเบียนรถ', 'สาขา', 'พนักงานหลัก', 'วงเงินบัตร/เดือน', 'จำนวนงาน', 'ค่าน้ำมันรวม', 'จำนวนลิตร', 'ระยะทาง(กม.)', 'เฉลี่ย/ลิตร', 'ค่าเฉลี่ย/JOB', 'กม./ลิตร', 'บาท/กม.'].join(','));
+      lines.push(['CAR ID', 'ทะเบียนรถ', 'สาขา', 'พนักงานหลัก', 'วงเงินบัตร/เดือน', 'จำนวนงาน', 'งานที่เสร็จ', 'ค่าน้ำมันรวม', 'จำนวนลิตร', 'ระยะทาง(กม.)', 'เฉลี่ย/ลิตร', 'ค่าเฉลี่ย/JOB (งานเสร็จ)', 'กม./ลิตร', 'บาท/กม.'].join(','));
       state.filteredVehicles.forEach((v) => {
         lines.push([
-          v.car_id, v.plate, v.branch, v.driver, v.monthly_limit, v.plans,
+          v.car_id, v.plate, v.branch, v.driver, v.monthly_limit, v.plans, v.completed_plans || 0,
           v.total_amount, v.total_liters, v.valid_km, v.avg_price,
           v.cost_per_plan ?? '', v.km_per_liter ?? '', v.baht_per_km ?? '',
         ].map((x) => `"${String(x).replace(/"/g, '""')}"`).join(','));

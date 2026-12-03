@@ -380,7 +380,7 @@ table.report-3m tfoot td {
 }
 .r3m-sticky-1 { position: sticky; left: 0; z-index: 2; background: #ffffff; }
 .r3m-sticky-2 { position: sticky; left: 82px; z-index: 2; background: #ffffff; }
-.r3m-sticky-3 { position: sticky; left: 174px; z-index: 2; background: #ffedd5; border-right: 2px solid #cbd5e1 !important; }
+.r3m-sticky-3 { position: sticky; left: 242px; z-index: 2; background: #ffedd5; border-right: 2px solid #cbd5e1 !important; }
 table.report-3m thead .r3m-sticky-1,
 table.report-3m thead .r3m-sticky-2,
 table.report-3m thead .r3m-sticky-3 { z-index: 4; background: #e2e8f0; color: #1e293b; }

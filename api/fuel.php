@@ -191,7 +191,7 @@ try {
     $rawEndParam = trim((string)($_GET['end'] ?? $rawStartParam));
 
     // ตรวจสอบ Server-Side Cache ก่อนยิง API ภายนอก (TTL 3 นาที, ล้างอัตโนมัติเมื่อนำเข้า CSV ใหม่)
-    $cacheKey = 'fuel_v1|' . $range . '|' . ($range === 'custom' ? ($rawStartParam . '|' . $rawEndParam) : '');
+    $cacheKey = 'fuel_v5|' . $range . '|' . ($range === 'custom' ? ($rawStartParam . '|' . $rawEndParam) : '');
     if (!$forceRefresh) {
         $cached = FuelCache::get($cacheKey, 180);
         if ($cached !== null) {
@@ -413,7 +413,7 @@ try {
         $parallelJobs['plans_cmp_before'] = [
             'table' => 'ser_plans',
             'query' => [
-                'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1"',
+                'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1","เวลาเช็คเอาท์"',
                 $planStartCol => [
                     'gte.' . $cmpStartStr . 'T00:00:00',
                     'lte.' . $beforeEndStr . 'T23:59:59',
@@ -442,7 +442,7 @@ try {
             $parallelJobs['plans_cmp_after'] = [
                 'table' => 'ser_plans',
                 'query' => [
-                    'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1"',
+                    'select' => '"วันที่แพลนงาน (เริ่ม)","ทะเบียนรถยนต์","CAR ID","สาขา","พนักงานบริการ1","เวลาเช็คเอาท์"',
                     $planStartCol => [
                         'gte.' . $afterStartStr . 'T00:00:00',
                         'lte.' . $cmpEndStr . 'T23:59:59',
@@ -552,6 +552,7 @@ try {
     $plansByDate = [];
     $plansByMonth = [];
     $plansByVehicleMonth = [];
+    $completedPlansByVehicleMonth = [];
     $plansByVehicleDate = [];
     $branchPivotCounts = []; // [branch][pKey] => count
     $totalPlansAll = 0;
@@ -616,6 +617,9 @@ try {
         if ($pMonth !== '') {
             $pmKey = $pKey . '|' . $pMonth;
             $plansByVehicleMonth[$pmKey] = ($plansByVehicleMonth[$pmKey] ?? 0) + 1;
+            if ($isCompleted) {
+                $completedPlansByVehicleMonth[$pmKey] = ($completedPlansByVehicleMonth[$pmKey] ?? 0) + 1;
+            }
         }
         if ($pDate !== '') {
             $planByVehicle[$pKey]['active_dates'][$pDate] = true;
@@ -648,16 +652,34 @@ try {
         }
     }
 
+    // ชื่อประจำรถสำหรับทะเบียนที่ระบุเพิ่มเติม (แสดงต่อท้ายทะเบียนรถและติดในข้อมูลผู้ใช้งาน)
+    $plateOwnerNames = [
+        normalizePlate('5กฮ6260') => 'qa',
+        normalizePlate('กพ5673') => 'รถส่วนตัวพี่ตั้ม',
+        normalizePlate('6กข9070') => 'qa',
+        normalizePlate('6กณ2443') => 'รถผู้บริหารคุณท็อป',
+        normalizePlate('1ฒห5665') => 'ช่างเก๋ ชะอำ',
+    ];
+
+    $formatPlateDisplay = static function (string $plateRaw, string $pKey) use ($plateOwnerNames): string {
+        $base = $plateRaw !== '' ? $plateRaw : 'ไม่ระบุทะเบียน';
+        if (isset($plateOwnerNames[$pKey])) {
+            return $base . ' (' . $plateOwnerNames[$pKey] . ')';
+        }
+        return $base;
+    };
+
     $vehicleMetaCache = [];
-    $resolveVehicleMeta = static function (string $pKey) use (&$planByVehicle, &$vehicleMetaCache): array {
+    $resolveVehicleMeta = static function (string $pKey) use (&$planByVehicle, &$vehicleMetaCache, $plateOwnerNames): array {
         if (isset($vehicleMetaCache[$pKey])) {
             return $vehicleMetaCache[$pKey];
         }
+        $overrideName = $plateOwnerNames[$pKey] ?? null;
         if (!isset($planByVehicle[$pKey])) {
             return $vehicleMetaCache[$pKey] = [
                 'car_id' => '-',
                 'branch' => 'ไม่ระบุ (ไม่มีแผนงาน)',
-                'driver' => '-',
+                'driver' => $overrideName ?? '-',
                 'plans' => 0,
                 'completed_plans' => 0,
                 'active_plan_days' => 0,
@@ -671,7 +693,9 @@ try {
             $branch = (string)array_key_first($info['branches']);
         }
         $driver = '-';
-        if (!empty($info['drivers'])) {
+        if ($overrideName !== null) {
+            $driver = $overrideName;
+        } elseif (!empty($info['drivers'])) {
             arsort($info['drivers']);
             $driver = (string)array_key_first($info['drivers']);
         }
@@ -773,8 +797,8 @@ try {
         $billDate = substr(cleanStr($r['วันที่เรียกเก็บเงิน'] ?? ''), 0, 10);
 
         $plateRaw = cleanStr($r['ทะเบียนรถ'] ?? '');
-        $plateDisplay = $plateRaw !== '' ? $plateRaw : 'ไม่ระบุทะเบียน';
         $pKey = $plateRaw !== '' ? normalizePlate($plateRaw) : '__unknown__';
+        $plateDisplay = $formatPlateDisplay($plateRaw, $pKey);
 
         $cardNo = cleanStr($r['หมายเลขบัตรฟลีทการ์ด'] ?? '');
         $cardHolder = cleanStr($r['ชื่อ-สกุลผู้ถือบัตร'] ?? '');
@@ -844,9 +868,11 @@ try {
                 'plate' => $plateDisplay,
                 'plate_key' => $pKey,
                 'branch' => $branchKey,
+                'driver' => $vMeta['driver'],
                 'month' => $txnMonth,
                 'monthly_limit' => $monthlyLimit,
                 'plans' => (int)($plansByVehicleMonth[$vmKey] ?? 0),
+                'completed_plans' => (int)($completedPlansByVehicleMonth[$vmKey] ?? 0),
                 'amount' => 0.0,
                 'liters' => 0.0,
                 'txns' => 0,
@@ -965,6 +991,7 @@ try {
                 'txns' => 0,
                 'vehicles_set' => [],
                 'plans' => 0,
+                'completed_plans' => 0,
             ];
         }
         $branchMap[$branchKey]['amount'] += $amount;
@@ -1028,6 +1055,12 @@ try {
         ];
     }
 
+    // ทะเบียนรถที่ตัดออกจากตารางสรุป (รายคัน / รายเดือน / Pivot)
+    $excludedSummaryPlates = array_flip(array_map('normalizePlate', [
+        'กพ5673',
+        '6กณ2443',
+    ]));
+
     // รวมจำนวนแผนงานของรถแต่ละสาขาและคำนวณ metrics รายคัน
     $overLimitVehicles = 0;
     $nearLimitVehicles = 0;
@@ -1036,10 +1069,16 @@ try {
     $limitUtilCount = 0;
 
     $vehiclesOut = [];
+    $vehiclesOutAmount = 0.0;
     foreach ($vehiclesMap as $pKey => $v) {
         if (isset($branchMap[$v['branch']])) {
             $branchMap[$v['branch']]['plans'] += $v['plans'];
+            $branchMap[$v['branch']]['completed_plans'] += $v['completed_plans'];
         }
+        if (isset($excludedSummaryPlates[$pKey])) {
+            continue;
+        }
+        $vehiclesOutAmount += $v['total_amount'];
 
         $peakMonthSpend = 0.0;
         $peakMonthKey = '';
@@ -1081,8 +1120,8 @@ try {
             }
         }
 
-        $costPerPlan = $v['plans'] > 0 ? round($v['total_amount'] / $v['plans'], 2) : null;
-        $litersPerPlan = $v['plans'] > 0 ? round($v['total_liters'] / $v['plans'], 2) : null;
+        $costPerPlan = $v['completed_plans'] > 0 ? round($v['total_amount'] / $v['completed_plans'], 2) : null;
+        $litersPerPlan = $v['completed_plans'] > 0 ? round($v['total_liters'] / $v['completed_plans'], 2) : null;
         $avgPrice = $v['total_liters'] > 0 ? round($v['total_amount'] / $v['total_liters'], 2) : 0.0;
 
         $mainFuel = 'ไม่ระบุ';
@@ -1135,6 +1174,9 @@ try {
     // จัดเตรียมตารางรายคัน x รายเดือน (สำหรับมุมมองรูปที่ 2)
     $vehicleMonthlyOut = [];
     foreach ($vehicleMonthlyMap as $vm) {
+        if (isset($excludedSummaryPlates[$vm['plate_key']])) {
+            continue;
+        }
         $kml = null;
         $bpk = null;
         if ($vm['valid_km'] >= 50 && $vm['valid_km_liters'] > 0) {
@@ -1145,16 +1187,18 @@ try {
             }
         }
         $avgPrice = $vm['liters'] > 0 ? round($vm['amount'] / $vm['liters'], 2) : 0.0;
-        $costPerPlan = $vm['plans'] > 0 ? round($vm['amount'] / $vm['plans'], 2) : null;
+        $costPerPlan = $vm['completed_plans'] > 0 ? round($vm['amount'] / $vm['completed_plans'], 2) : null;
 
         $vehicleMonthlyOut[] = [
             'car_id' => $vm['car_id'],
             'plate' => $vm['plate'],
             'plate_key' => $vm['plate_key'],
             'branch' => $vm['branch'],
+            'driver' => $vm['driver'],
             'month' => $vm['month'],
             'monthly_limit' => round($vm['monthly_limit'], 2),
             'plans' => $vm['plans'],
+            'completed_plans' => $vm['completed_plans'],
             'amount' => round($vm['amount'], 2),
             'liters' => round($vm['liters'], 2),
             'txns' => $vm['txns'],
@@ -1213,6 +1257,7 @@ try {
         'plate_key' => $v['plate_key'],
         'plate' => $v['plate'],
         'car_id' => $v['car_id'],
+        'driver' => $v['driver'],
     ], array_slice($vehiclesOut, 0, 14));
 
     $pivotBranch = $buildPivot($branchPivotCounts, $pivotCols);
@@ -1222,6 +1267,7 @@ try {
     $branchesChart = [];
     foreach ($branchMap as $b) {
         $plansCnt = (int)$b['plans'];
+        $completedCnt = (int)$b['completed_plans'];
         $branchesChart[] = [
             'label' => $b['label'],
             'amount' => round($b['amount'], 2),
@@ -1229,7 +1275,8 @@ try {
             'txns' => $b['txns'],
             'vehicles' => count($b['vehicles_set']),
             'plans' => $plansCnt,
-            'cost_per_plan' => $plansCnt > 0 ? round($b['amount'] / $plansCnt, 2) : null,
+            'completed_plans' => $completedCnt,
+            'cost_per_plan' => $completedCnt > 0 ? round($b['amount'] / $completedCnt, 2) : null,
         ];
     }
     usort($branchesChart, static fn(array $a, array $b): int => $b['amount'] <=> $a['amount']);
@@ -1260,10 +1307,10 @@ try {
     // สรุป KPI ภาพรวม
     $vehicleCount = count($vehiclesOut);
     $avgPricePerLiter = $totalLiters > 0 ? round($totalAmount / $totalLiters, 2) : 0.0;
-    $avgCostPerVehicle = $vehicleCount > 0 ? round($totalAmount / $vehicleCount, 2) : 0.0;
+    $avgCostPerVehicle = $vehicleCount > 0 ? round($vehiclesOutAmount / $vehicleCount, 2) : 0.0;
     $avgLimitUtil = $limitUtilCount > 0 ? round($limitUtilSum / $limitUtilCount, 1) : 0.0;
-    $costPerPlanAll = $totalPlansAll > 0 ? round($totalAmount / $totalPlansAll, 2) : null;
-    $litersPerPlanAll = $totalPlansAll > 0 ? round($totalLiters / $totalPlansAll, 2) : null;
+    $costPerPlanAll = $completedPlansAll > 0 ? round($totalAmount / $completedPlansAll, 2) : null;
+    $litersPerPlanAll = $completedPlansAll > 0 ? round($totalLiters / $completedPlansAll, 2) : null;
 
     $fleetKmPerLiter = null;
     $fleetBahtPerKm = null;
@@ -1314,7 +1361,9 @@ try {
     }
 
     $cmpPlansByMonth = [];
+    $cmpCompletedByMonth = [];
     $cmpPlansByVehMonth = [];
+    $cmpCompletedByVehMonth = [];
     $cmpVehMeta = [];
     foreach ($cmpPlanRows as $p) {
         $pd = parsePlanDate($p['วันที่แพลนงาน (เริ่ม)'] ?? null);
@@ -1322,13 +1371,20 @@ try {
         if (!isset($cmpMonthSet[$pm])) {
             continue;
         }
+        $isCmpCompleted = cleanStr($p['เวลาเช็คเอาท์'] ?? '') !== '';
         $cmpPlansByMonth[$pm] = ($cmpPlansByMonth[$pm] ?? 0) + 1;
+        if ($isCmpCompleted) {
+            $cmpCompletedByMonth[$pm] = ($cmpCompletedByMonth[$pm] ?? 0) + 1;
+        }
         $pl = cleanStr($p['ทะเบียนรถยนต์'] ?? '');
         if ($pl === '' || $pl === '-') {
             continue;
         }
         $pk = normalizePlate($pl);
         $cmpPlansByVehMonth[$pk . '|' . $pm] = ($cmpPlansByVehMonth[$pk . '|' . $pm] ?? 0) + 1;
+        if ($isCmpCompleted) {
+            $cmpCompletedByVehMonth[$pk . '|' . $pm] = ($cmpCompletedByVehMonth[$pk . '|' . $pm] ?? 0) + 1;
+        }
         if (!isset($cmpVehMeta[$pk])) {
             $cmpVehMeta[$pk] = ['car_id' => '', 'branches' => [], 'drivers' => []];
         }
@@ -1356,6 +1412,7 @@ try {
             'txns' => 0,
             'vehicles_set' => [],
             'plans' => (int)($cmpPlansByMonth[$mk] ?? 0),
+            'completed_plans' => (int)($cmpCompletedByMonth[$mk] ?? 0),
             'valid_km' => 0.0,
             'valid_liters' => 0.0,
             'valid_cost' => 0.0,
@@ -1375,8 +1432,8 @@ try {
         $d = substr(cleanStr($r['วันที่ทำรายการ'] ?? ''), 0, 10);
         $mk = strlen($d) >= 7 ? substr($d, 0, 7) : '';
         $plRaw = cleanStr($r['ทะเบียนรถ'] ?? '');
-        $plDisplay = $plRaw !== '' ? $plRaw : 'ไม่ระบุทะเบียน';
         $pk = $plRaw !== '' ? normalizePlate($plRaw) : '__unknown__';
+        $plDisplay = $formatPlateDisplay($plRaw, $pk);
         if (isset($excludedCmp3mPlates[$pk])) {
             continue;
         }
@@ -1418,7 +1475,9 @@ try {
                 $brName = (string)array_key_first($metaInfo['branches']);
             }
             $drName = '-';
-            if ($metaInfo && !empty($metaInfo['drivers'])) {
+            if (isset($plateOwnerNames[$pk])) {
+                $drName = $plateOwnerNames[$pk];
+            } elseif ($metaInfo && !empty($metaInfo['drivers'])) {
                 arsort($metaInfo['drivers']);
                 $drName = (string)array_key_first($metaInfo['drivers']);
             }
@@ -1429,6 +1488,7 @@ try {
                     'liters' => 0.0,
                     'txns' => 0,
                     'plans' => (int)($cmpPlansByVehMonth[$pk . '|' . $k0] ?? 0),
+                    'completed_plans' => (int)($cmpCompletedByVehMonth[$pk . '|' . $k0] ?? 0),
                     'valid_km' => 0.0,
                     'valid_liters' => 0.0,
                     'valid_cost' => 0.0,
@@ -1489,7 +1549,8 @@ try {
             'txns' => $md['txns'],
             'vehicles' => count($md['vehicles_set']),
             'plans' => $md['plans'],
-            'cost_per_plan' => $md['plans'] > 0 ? round($md['amount'] / $md['plans'], 2) : null,
+            'completed_plans' => $md['completed_plans'],
+            'cost_per_plan' => $md['completed_plans'] > 0 ? round($md['amount'] / $md['completed_plans'], 2) : null,
             'distance_km' => (int)round($md['valid_km']),
             'km_per_liter' => $kml,
             'baht_per_km' => $bpk,
@@ -1506,12 +1567,14 @@ try {
         $totAmt = 0.0;
         $totLit = 0.0;
         $totPlans = 0;
+        $totCompletedPlans = 0;
         $formattedMonths = [];
         foreach ($cmpMonthKeys as $mk) {
             $m = $v['months'][$mk];
             $totAmt += $m['amount'];
             $totLit += $m['liters'];
             $totPlans += $m['plans'];
+            $totCompletedPlans += $m['completed_plans'];
             $kml = null;
             $bpk = null;
             if ($m['valid_km'] >= 50 && $m['valid_liters'] > 0) {
@@ -1527,7 +1590,8 @@ try {
                 'avg_price' => $m['liters'] > 0 ? round($m['amount'] / $m['liters'], 2) : null,
                 'txns' => $m['txns'],
                 'plans' => $m['plans'],
-                'cost_per_plan' => $m['plans'] > 0 ? round($m['amount'] / $m['plans'], 2) : null,
+                'completed_plans' => $m['completed_plans'],
+                'cost_per_plan' => $m['completed_plans'] > 0 ? round($m['amount'] / $m['completed_plans'], 2) : null,
                 'distance_km' => (int)round($m['valid_km']),
                 'km_per_liter' => $kml,
                 'baht_per_km' => $bpk,
@@ -1549,6 +1613,7 @@ try {
             'total_3m_amount' => round($totAmt, 2),
             'total_3m_liters' => round($totLit, 2),
             'total_3m_plans' => $totPlans,
+            'total_3m_completed_plans' => $totCompletedPlans,
             'latest_vs_prev_pct' => $latestMom,
         ];
     }

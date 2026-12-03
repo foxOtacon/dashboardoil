@@ -65,6 +65,7 @@
   function openTxnModal(r) {
     const sub = [
       `<span class="tag-chip">${escapeHtml(r.plate)}</span>`,
+      r.driver && r.driver !== '-' && !r.plate.includes(`(${r.driver})`) ? `<span class="tag-chip">${escapeHtml(r.driver)}</span>` : '',
       `<span class="tag-chip">สาขา ${escapeHtml(r.branch)}</span>`,
       flagBadges(r.flags),
     ].join('');

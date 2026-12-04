@@ -11,6 +11,7 @@
     { "source": "/", "destination": "/api/router.php?page=index" },
     { "source": "/index.php", "destination": "/api/router.php?page=index" },
     { "source": "/vehicles.php", "destination": "/api/router.php?page=vehicles" },
+    { "source": "/persons.php", "destination": "/api/router.php?page=persons" },
     { "source": "/transactions.php", "destination": "/api/router.php?page=transactions" },
     { "source": "/import.php", "destination": "/api/router.php?page=import" }
   ]

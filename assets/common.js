@@ -5,12 +5,13 @@ window.FuelApp = (() => {
 
   const sharedState = {
     range: 'latest_month',
+    selectedMonth: '',
     customStart: '',
     customEnd: '',
     data: null,
   };
 
-  const CACHE_PREFIX = 'fuel_api_cache_v7:';
+  const CACHE_PREFIX = 'fuel_api_cache_v9:';
   const CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
   const numberFormatters = new Map();
   const thaiDateCache = new Map();
@@ -147,12 +148,44 @@ window.FuelApp = (() => {
     if (sideEl && meta.latest_data_date) {
       sideEl.textContent = `ข้อมูลล่าสุด: ${formatThaiDate(meta.latest_data_date)}`;
     }
+
+    // ตั้งค่าเริ่มต้นให้ตัวเลือกเดือนตรงกับเดือนที่มีข้อมูลล่าสุด หากผู้ใช้ยังไม่ได้เลือกเอง
+    if (!sharedState.selectedMonth && meta.latest_data_date && meta.latest_data_date.length >= 7) {
+      const ym = meta.latest_data_date.slice(0, 7);
+      syncMonthPickerInputs(ym);
+    }
+  }
+
+  function syncMonthPickerInputs(ym) {
+    if (!ym || ym.length < 7) return;
+    const [y, m] = ym.split('-');
+    const ySel = $('monthPickerYear');
+    const mSel = $('monthPickerMonth');
+    if (ySel && y) {
+      if (!Array.from(ySel.options).some((o) => o.value === y)) {
+        const opt = document.createElement('option');
+        opt.value = y;
+        opt.textContent = String(Number(y) + 543);
+        ySel.appendChild(opt);
+      }
+      ySel.value = y;
+    }
+    if (mSel && m) mSel.value = m;
+  }
+
+  function readMonthPickerValue() {
+    const y = $('monthPickerYear')?.value || '';
+    const m = $('monthPickerMonth')?.value || '';
+    return y && m ? `${y}-${m}` : '';
   }
 
   function buildRangeQuery() {
     if (sharedState.range === 'custom' && sharedState.customStart) {
       const end = sharedState.customEnd || sharedState.customStart;
       return `range=custom&start=${encodeURIComponent(sharedState.customStart)}&end=${encodeURIComponent(end)}`;
+    }
+    if (sharedState.range === 'month' && sharedState.selectedMonth) {
+      return `range=month&month=${encodeURIComponent(sharedState.selectedMonth)}`;
     }
     return `range=${encodeURIComponent(sharedState.range)}`;
   }
@@ -161,6 +194,10 @@ window.FuelApp = (() => {
     document.querySelectorAll('.range-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.range === sharedState.range);
     });
+    const monthBar = $('monthPickerBar');
+    if (monthBar) {
+      monthBar.classList.toggle('hidden', sharedState.range !== 'month');
+    }
     const customBar = $('customDateBar');
     if (customBar) {
       customBar.classList.toggle('hidden', sharedState.range !== 'custom');
@@ -249,11 +286,18 @@ window.FuelApp = (() => {
     // Restore range from URL query or sessionStorage
     const params = new URLSearchParams(window.location.search);
     const savedRange = params.get('range') || sessionStorage.getItem('fuel_range') || 'latest_month';
+    const savedMonth = params.get('month') || sessionStorage.getItem('fuel_month') || '';
     const savedStart = params.get('start') || sessionStorage.getItem('fuel_start') || '';
     const savedEnd = params.get('end') || sessionStorage.getItem('fuel_end') || '';
 
-    if (['latest_month', '3m', '6m', 'ytd', 'custom'].includes(savedRange)) {
+    if (['latest_month', 'month', '3m', '6m', 'ytd', 'custom'].includes(savedRange)) {
       sharedState.range = savedRange;
+    }
+    if (savedMonth && /^\d{4}-\d{2}$/.test(savedMonth)) {
+      sharedState.selectedMonth = savedMonth;
+      syncMonthPickerInputs(savedMonth);
+    } else if (sharedState.range === 'month') {
+      sharedState.selectedMonth = readMonthPickerValue();
     }
     if (savedStart) {
       sharedState.customStart = savedStart;
@@ -289,17 +333,46 @@ window.FuelApp = (() => {
     });
 
     // Period filter buttons
+    const applySelectedMonth = (ym) => {
+      if (!ym || !/^\d{4}-\d{2}$/.test(ym)) return;
+      sharedState.range = 'month';
+      sharedState.selectedMonth = ym;
+      sessionStorage.setItem('fuel_range', 'month');
+      sessionStorage.setItem('fuel_month', ym);
+      syncMonthPickerInputs(ym);
+      updateRangeButtons();
+      onReload();
+    };
+
+    const shiftSelectedMonth = (deltaMonths) => {
+      const cur = sharedState.selectedMonth || readMonthPickerValue();
+      if (!cur || !/^\d{4}-\d{2}$/.test(cur)) return;
+      const [y, m] = cur.split('-').map(Number);
+      const dt = new Date(y, (m - 1) + deltaMonths, 1);
+      const nextYm = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+      applySelectedMonth(nextYm);
+    };
+
     document.querySelectorAll('.range-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextRange = btn.dataset.range;
         sharedState.range = nextRange;
         sessionStorage.setItem('fuel_range', nextRange);
         updateRangeButtons();
-        if (nextRange !== 'custom') {
+        if (nextRange === 'month') {
+          const ym = sharedState.selectedMonth || readMonthPickerValue();
+          if (ym) applySelectedMonth(ym);
+        } else if (nextRange !== 'custom') {
           onReload();
         }
       });
     });
+
+    $('applyMonthBtn')?.addEventListener('click', () => applySelectedMonth(readMonthPickerValue()));
+    $('monthPickerMonth')?.addEventListener('change', () => applySelectedMonth(readMonthPickerValue()));
+    $('monthPickerYear')?.addEventListener('change', () => applySelectedMonth(readMonthPickerValue()));
+    $('prevMonthBtn')?.addEventListener('click', () => shiftSelectedMonth(-1));
+    $('nextMonthBtn')?.addEventListener('click', () => shiftSelectedMonth(1));
 
     $('applyCustomDateBtn')?.addEventListener('click', () => {
       const s = $('customStartDate')?.value || '';
@@ -369,6 +442,18 @@ window.FuelApp = (() => {
     return 'poor';
   }
 
+  function compareNullable(aVal, bVal, dir = 'desc') {
+    const aNull = aVal === null || aVal === undefined || aVal === '' || (typeof aVal === 'number' && Number.isNaN(aVal));
+    const bNull = bVal === null || bVal === undefined || bVal === '' || (typeof bVal === 'number' && Number.isNaN(bVal));
+    if (aNull && bNull) return 0;
+    if (aNull) return 1;
+    if (bNull) return -1;
+    if (typeof aVal === 'string' && typeof bVal === 'string') {
+      return dir === 'asc' ? aVal.localeCompare(bVal, 'th') : bVal.localeCompare(aVal, 'th');
+    }
+    return dir === 'asc' ? (Number(aVal) - Number(bVal)) : (Number(bVal) - Number(aVal));
+  }
+
   return {
     $,
     state: sharedState,
@@ -387,5 +472,6 @@ window.FuelApp = (() => {
     heatClass,
     gradeKmlClient,
     gradeBpkClient,
+    compareNullable,
   };
 })();

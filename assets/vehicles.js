@@ -4,23 +4,31 @@
   const {
     $, escapeHtml, formatNumber, formatBaht, formatThaiDate, debounce,
     fetchFuelData, openModal, initShell, limitStatusBadge, flagBadges,
-    heatClass, gradeKmlClient, gradeBpkClient,
+    heatClass, gradeKmlClient, gradeBpkClient, compareNullable,
   } = window.FuelApp;
 
   const state = {
     data: null,
     view: 'summary', // 'summary' | 'monthly' | 'pivot'
     pivotMode: 'by_province', // 'by_province' | 'by_branch'
+    trendTarget: '__top5__', // '__top5__' | '__fleet__' | plate_key
+    trendMetric: 'amount', // 'amount' | 'km_per_liter' | 'baht_per_km' | 'cost_per_plan' | 'distance_km'
+    trendAvailableMonths: [],
+    trendSelectedMonths: null, // null = all months, or Set<string>
     filteredVehicles: [],
     filteredMonthly: [],
     search: '',
     plateFilter: '',
     branch: '',
     limitFilter: '',
+    kmlGradeFilter: '',
+    bpkGradeFilter: '',
     sortBy: 'total_amount',
+    sortDir: 'desc', // 'desc' | 'asc'
     charts: {
       limitCompare: null,
       scatter: null,
+      trendLine: null,
     },
   };
 
@@ -179,6 +187,396 @@
     });
     pSel.value = (data.vehicles || []).some((v) => v.plate_key === prevP) ? prevP : '';
     state.plateFilter = pSel.value;
+
+    const tSel = $('vehTrendTargetSelect');
+    if (tSel) {
+      const prevT = state.trendTarget;
+      tSel.innerHTML = [
+        '<option value="__top5__">เปรียบเทียบ Top 5 รถใช้น้ำมันสูงสุด</option>',
+        '<option value="__fleet__">ภาพรวมฟลีท (ทุกคัน)</option>',
+      ].join('');
+      (data.vehicles || []).forEach((v) => {
+        const opt = document.createElement('option');
+        opt.value = v.plate_key;
+        const driverLabel = v.driver && v.driver !== '-' && !v.plate.includes(`(${v.driver})`) ? ` · ${v.driver}` : '';
+        opt.textContent = `${v.car_id !== '-' ? `[${v.car_id}] ` : ''}${v.plate}${driverLabel} (${v.branch})`;
+        tSel.appendChild(opt);
+      });
+      const validTargets = new Set(['__top5__', '__fleet__', ...(data.vehicles || []).map((v) => v.plate_key)]);
+      tSel.value = validTargets.has(prevT) ? prevT : '__top5__';
+      state.trendTarget = tSel.value;
+    }
+  }
+
+  function formatMonthShort(ym) {
+    if (!ym || ym.length < 7) return ym || '';
+    const THAI_MONTHS = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+    const y = Number(ym.slice(0, 4));
+    const m = Number(ym.slice(5, 7));
+    return `${THAI_MONTHS[Math.max(1, Math.min(12, m)) - 1]} ${String(y + 543).slice(-2)}`;
+  }
+
+  function renderTrendMonthBar(rawMonthKeys) {
+    const bar = $('vehTrendMonthBar');
+    if (!bar) return;
+    if (!rawMonthKeys || rawMonthKeys.length < 2) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    bar.classList.remove('hidden');
+    const isAll = state.trendSelectedMonths === null;
+    const allCls = isAll
+      ? 'bg-brand-600 text-white border-brand-600 font-semibold'
+      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 font-medium';
+    const chipsHtml = rawMonthKeys.map((mk) => {
+      const selected = isAll || state.trendSelectedMonths.has(mk);
+      const cls = selected
+        ? 'bg-brand-50 text-brand-700 border-brand-600/40 font-semibold'
+        : 'bg-white text-slate-400 border-slate-200 hover:text-slate-700 hover:bg-slate-50 font-medium';
+      return `<button type="button" class="veh-trend-month-chip px-2.5 py-1 rounded-lg border text-xs transition-colors cursor-pointer" data-month="${escapeHtml(mk)}">${escapeHtml(formatMonthShort(mk))}</button>`.replace('class="veh-trend-month-chip', `class="veh-trend-month-chip ${cls}`);
+    }).join('');
+
+    bar.innerHTML = `
+      <span class="text-xs font-medium text-slate-500 mr-1">เลือกเดือนบนกราฟ:</span>
+      <button type="button" class="veh-trend-month-all px-2.5 py-1 rounded-lg border text-xs transition-colors cursor-pointer ${allCls}">ทุกเดือน (${rawMonthKeys.length})</button>
+      ${chipsHtml}
+    `;
+  }
+
+  function renderVehicleTrendLineChart(data) {
+    destroyChart('trendLine');
+    const canvas = $('vehicleTrendLineChart');
+    if (!canvas) return;
+
+    const metric = state.trendMetric;
+    const target = state.trendTarget;
+    const palette = ['#0d6b57', '#0284c7', '#f59e0b', '#e11d48', '#7c3aed'];
+
+    const metricMeta = {
+      amount: { label: 'ค่าน้ำมัน (บาท)', unit: '฿', decimals: 0 },
+      km_per_liter: { label: 'อัตราสิ้นเปลือง (กม./ลิตร)', unit: 'กม./ลิตร', decimals: 2 },
+      baht_per_km: { label: 'ค่าใช้จ่ายต่อระยะทาง (บาท/กม.)', unit: '฿/กม.', decimals: 2 },
+      cost_per_plan: { label: 'ค่าเฉลี่ยน้ำมันต่อ JOB (บาท/งาน)', unit: '฿/JOB', decimals: 0 },
+      distance_km: { label: 'ระยะทางที่วิ่งได้ (กม.)', unit: 'กม.', decimals: 0 },
+    };
+    const mInfo = metricMeta[metric] || metricMeta.amount;
+
+    const vehMonthly = data.vehicle_monthly || [];
+    const periodMonths = Array.from(new Set(vehMonthly.map((r) => r.month).filter(Boolean))).sort();
+    const useCmp3m = periodMonths.length < 2 && Boolean(data.comparison_3m?.month_keys?.length);
+
+    const rawMonthKeys = useCmp3m ? [...data.comparison_3m.month_keys] : periodMonths;
+    const prevAvailKey = state.trendAvailableMonths.join(',');
+    const nextAvailKey = rawMonthKeys.join(',');
+    if (prevAvailKey !== nextAvailKey) {
+      state.trendAvailableMonths = rawMonthKeys;
+      state.trendSelectedMonths = null;
+    }
+    renderTrendMonthBar(rawMonthKeys);
+
+    let monthKeys = state.trendSelectedMonths
+      ? rawMonthKeys.filter((mk) => state.trendSelectedMonths.has(mk))
+      : [...rawMonthKeys];
+    if (monthKeys.length === 0) monthKeys = [...rawMonthKeys];
+
+    let labels = monthKeys.map((mk) => formatMonthShort(mk));
+    const datasets = [];
+    let subtitleText = '';
+    const periodSpan = labels.length > 1
+      ? `${labels[0]} – ${labels[labels.length - 1]}`
+      : (labels[0] || '');
+
+    // Lookup helpers
+    const vehByKey = new Map((data.vehicles || []).map((v) => [v.plate_key, v]));
+
+    if (useCmp3m) {
+      const cmp = data.comparison_3m;
+      const cmpByPlate = new Map((cmp.by_vehicle || []).map((v) => [v.plate, v]));
+
+      if (target === '__fleet__') {
+        const cmpMonthsByKey = new Map((cmp.months || []).map((m) => [m.month, m]));
+        datasets.push({
+          label: `ภาพรวมฟลีท · ${mInfo.label}`,
+          data: monthKeys.map((mk) => {
+            const md = cmpMonthsByKey.get(mk);
+            if (!md) return null;
+            const val = md[metric];
+            return val !== undefined && val !== null && (metric !== 'distance_km' || val > 0) ? val : null;
+          }),
+          borderColor: '#0d6b57',
+          backgroundColor: 'rgba(13, 107, 87, 0.12)',
+          borderWidth: 2.8,
+          pointRadius: 4.5,
+          pointHoverRadius: 7,
+          tension: 0.3,
+          fill: true,
+          spanGaps: true,
+        });
+        subtitleText = `ภาพรวมฟลีท (ทุกคัน) · แนวโน้มย้อนหลัง 3 เดือน (${periodSpan})`;
+      } else if (target === '__top5__') {
+        const top5 = (cmp.by_vehicle || []).slice(0, 5);
+        top5.forEach((v, idx) => {
+          const color = palette[idx % palette.length];
+          datasets.push({
+            label: v.plate,
+            data: monthKeys.map((mk) => {
+              const md = v.months?.[mk];
+              if (!md) return null;
+              const val = md[metric];
+              if (val === undefined || val === null) return null;
+              if ((metric === 'amount' || metric === 'distance_km') && val <= 0) return null;
+              return val;
+            }),
+            borderColor: color,
+            backgroundColor: color,
+            borderWidth: 2.5,
+            pointRadius: 4,
+            pointHoverRadius: 6.5,
+            tension: 0.28,
+            fill: false,
+            spanGaps: true,
+          });
+        });
+        subtitleText = `เปรียบเทียบ Top 5 รถใช้น้ำมันสูงสุด · แนวโน้มย้อนหลัง 3 เดือน (${periodSpan})`;
+      } else {
+        const selVeh = vehByKey.get(target);
+        const cmpVeh = selVeh ? cmpByPlate.get(selVeh.plate) : null;
+        if (cmpVeh) {
+          datasets.push({
+            label: `${cmpVeh.plate} · ${mInfo.label}`,
+            data: monthKeys.map((mk) => {
+              const md = cmpVeh.months?.[mk];
+              if (!md) return null;
+              const val = md[metric];
+              if (val === undefined || val === null) return null;
+              if ((metric === 'amount' || metric === 'distance_km') && val <= 0) return null;
+              return val;
+            }),
+            borderColor: '#0d6b57',
+            backgroundColor: 'rgba(13, 107, 87, 0.12)',
+            borderWidth: 2.8,
+            pointRadius: 5,
+            pointHoverRadius: 7.5,
+            tension: 0.3,
+            fill: true,
+            spanGaps: true,
+          });
+          if (metric === 'amount' && cmpVeh.monthly_limit > 0) {
+            datasets.push({
+              label: `วงเงินบัตร/เดือน (${formatBaht(cmpVeh.monthly_limit, 0)})`,
+              data: monthKeys.map(() => cmpVeh.monthly_limit),
+              borderColor: '#ef4444',
+              borderWidth: 1.8,
+              borderDash: [6, 4],
+              pointRadius: 0,
+              fill: false,
+            });
+          }
+          subtitleText = `ทะเบียน ${cmpVeh.plate} (${cmpVeh.branch}) · แนวโน้มย้อนหลัง 3 เดือน (${periodSpan})`;
+        } else if (selVeh) {
+          // รถสำนักงาน/รถที่ไม่อยู่ใน comparison_3m: แสดงแนวโน้มรายวันตามรอบการเติมจริงในเดือนนี้
+          const txns = (data.rows || [])
+            .filter((r) => r.plate_key === selVeh.plate_key)
+            .slice()
+            .sort((a, b) => `${a.txn_date} ${a.txn_time}`.localeCompare(`${b.txn_date} ${b.txn_time}`));
+          labels = txns.map((t) => formatThaiDate(t.txn_date));
+          datasets.push({
+            label: `${selVeh.plate} · ยอดเติมแต่ละครั้ง (บาท)`,
+            data: txns.map((t) => (metric === 'distance_km' ? (t.delta_km ?? null) : t.amount)),
+            borderColor: '#0d6b57',
+            backgroundColor: 'rgba(13, 107, 87, 0.12)',
+            borderWidth: 2.5,
+            pointRadius: 4.5,
+            tension: 0.28,
+            fill: true,
+            spanGaps: true,
+          });
+          subtitleText = `ทะเบียน ${selVeh.plate} · แสดงแนวโน้มตามรอบการเติมน้ำมันในช่วงเวลาที่เลือก (${txns.length} ครั้ง)`;
+        }
+      }
+    } else {
+      // Index vehicle_monthly by plate_key|month
+      const vmIndex = new Map();
+      vehMonthly.forEach((r) => {
+        vmIndex.set(`${r.plate_key}|${r.month}`, r);
+      });
+
+      if (target === '__fleet__') {
+        const fleetByMonth = new Map();
+        monthKeys.forEach((mk) => {
+          fleetByMonth.set(mk, { amount: 0, completed: 0, distance_km: 0, wKm: 0, wLiters: 0, wCost: 0 });
+        });
+        vehMonthly.forEach((r) => {
+          const agg = fleetByMonth.get(r.month);
+          if (!agg) return;
+          agg.amount += r.amount || 0;
+          agg.completed += r.completed_plans || 0;
+          agg.distance_km += r.distance_km || 0;
+          if (r.km_per_liter && r.distance_km > 0) {
+            agg.wKm += r.distance_km;
+            agg.wLiters += (r.valid_km_liters > 0 ? r.valid_km_liters : r.distance_km / r.km_per_liter);
+            agg.wCost += (r.valid_km_cost > 0 ? r.valid_km_cost : r.distance_km * r.baht_per_km);
+          }
+        });
+
+        datasets.push({
+          label: `ภาพรวมฟลีท · ${mInfo.label}`,
+          data: monthKeys.map((mk) => {
+            const a = fleetByMonth.get(mk);
+            if (!a) return null;
+            if (metric === 'amount') return a.amount > 0 ? Math.round(a.amount) : null;
+            if (metric === 'distance_km') return a.distance_km > 0 ? Math.round(a.distance_km) : null;
+            if (metric === 'cost_per_plan') return a.completed > 0 ? Number((a.amount / a.completed).toFixed(2)) : null;
+            if (metric === 'km_per_liter') return a.wLiters > 0 ? Number((a.wKm / a.wLiters).toFixed(2)) : null;
+            if (metric === 'baht_per_km') return a.wKm > 0 ? Number((a.wCost / a.wKm).toFixed(2)) : null;
+            return null;
+          }),
+          borderColor: '#0d6b57',
+          backgroundColor: 'rgba(13, 107, 87, 0.12)',
+          borderWidth: 2.8,
+          pointRadius: 4.5,
+          pointHoverRadius: 7,
+          tension: 0.3,
+          fill: true,
+          spanGaps: true,
+        });
+        subtitleText = `ภาพรวมฟลีท (ทุกคัน) · แนวโน้มรายเดือน (${periodSpan})`;
+      } else if (target === '__top5__') {
+        const top5 = (data.vehicles || []).slice(0, 5);
+        top5.forEach((v, idx) => {
+          const color = palette[idx % palette.length];
+          datasets.push({
+            label: v.plate,
+            data: monthKeys.map((mk) => {
+              const r = vmIndex.get(`${v.plate_key}|${mk}`);
+              if (!r) return null;
+              const val = r[metric];
+              if (val === undefined || val === null) return null;
+              if ((metric === 'amount' || metric === 'distance_km') && val <= 0) return null;
+              return val;
+            }),
+            borderColor: color,
+            backgroundColor: color,
+            borderWidth: 2.5,
+            pointRadius: 4,
+            pointHoverRadius: 6.5,
+            tension: 0.28,
+            fill: false,
+            spanGaps: true,
+          });
+        });
+        subtitleText = `เปรียบเทียบ Top 5 รถใช้น้ำมันสูงสุด · แนวโน้มรายเดือน (${periodSpan})`;
+      } else {
+        const selVeh = vehByKey.get(target);
+        if (selVeh) {
+          datasets.push({
+            label: `${selVeh.plate} · ${mInfo.label}`,
+            data: monthKeys.map((mk) => {
+              const r = vmIndex.get(`${selVeh.plate_key}|${mk}`);
+              if (!r) return null;
+              const val = r[metric];
+              if (val === undefined || val === null) return null;
+              if ((metric === 'amount' || metric === 'distance_km') && val <= 0) return null;
+              return val;
+            }),
+            borderColor: '#0d6b57',
+            backgroundColor: 'rgba(13, 107, 87, 0.12)',
+            borderWidth: 2.8,
+            pointRadius: 5,
+            pointHoverRadius: 7.5,
+            tension: 0.3,
+            fill: true,
+            spanGaps: true,
+          });
+          if (metric === 'amount' && selVeh.monthly_limit > 0) {
+            datasets.push({
+              label: `วงเงินบัตร/เดือน (${formatBaht(selVeh.monthly_limit, 0)})`,
+              data: monthKeys.map(() => selVeh.monthly_limit),
+              borderColor: '#ef4444',
+              borderWidth: 1.8,
+              borderDash: [6, 4],
+              pointRadius: 0,
+              fill: false,
+            });
+          }
+          subtitleText = `ทะเบียน ${selVeh.plate} (${selVeh.branch}) · แนวโน้มรายเดือน (${periodSpan})`;
+        }
+      }
+    }
+
+    // เส้นอ้างอิงเกณฑ์มาตรฐานสำหรับอัตราสิ้นเปลือง
+    if (labels.length > 0 && metric === 'km_per_liter') {
+      datasets.push({
+        label: 'เกณฑ์มาตรฐานดี (11.0 กม./ลิตร)',
+        data: labels.map(() => 11.0),
+        borderColor: 'rgba(16, 185, 129, 0.7)',
+        borderWidth: 1.5,
+        borderDash: [5, 5],
+        pointRadius: 0,
+        fill: false,
+      });
+    } else if (labels.length > 0 && metric === 'baht_per_km') {
+      datasets.push({
+        label: 'เกณฑ์มาตรฐานดี (3.10 ฿/กม.)',
+        data: labels.map(() => 3.10),
+        borderColor: 'rgba(245, 158, 11, 0.8)',
+        borderWidth: 1.5,
+        borderDash: [5, 5],
+        pointRadius: 0,
+        fill: false,
+      });
+    }
+
+    const subEl = $('vehTrendSubtitle');
+    if (subEl && subtitleText) {
+      subEl.textContent = subtitleText;
+    }
+
+    const ctx = canvas.getContext('2d');
+    state.charts.trendLine = new Chart(ctx, {
+      type: 'line',
+      data: { labels, datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: {
+            position: 'top',
+            labels: {
+              usePointStyle: true,
+              boxWidth: 8,
+              padding: 14,
+              font: { family: 'IBM Plex Sans Thai', size: 12 },
+            },
+          },
+          tooltip: {
+            callbacks: {
+              label: (c) => {
+                const v = c.parsed.y;
+                if (v === null || v === undefined) return `${c.dataset.label}: ไม่มีข้อมูล`;
+                return `${c.dataset.label}: ${formatNumber(v, mInfo.decimals)} ${mInfo.unit}`;
+              },
+            },
+          },
+        },
+        scales: {
+          x: {
+            grid: { display: false },
+            ticks: { font: { family: 'IBM Plex Sans Thai', size: 11.5 } },
+          },
+          y: {
+            beginAtZero: metric !== 'km_per_liter' && metric !== 'baht_per_km',
+            grid: { color: '#f1f5f9' },
+            ticks: {
+              callback: (v) => `${formatNumber(v, mInfo.decimals === 2 ? 1 : 0)} ${mInfo.unit}`,
+              font: { size: 11 },
+            },
+          },
+        },
+      },
+    });
   }
 
   function openVehicleDetail(v) {
@@ -237,7 +635,7 @@
         </div>
         <div>
           <div class="detail-label">ระยะทางและอัตราสิ้นเปลือง</div>
-          <div class="detail-val">${v.valid_km > 0 ? `${formatNumber(v.valid_km)} กม.` : '-'} · ${v.km_per_liter ? `${formatNumber(v.km_per_liter, 2)} กม./ลิตร (${formatNumber(v.baht_per_km, 2)} ฿/กม.)` : 'ข้อมูลเลขไมล์ไม่เพียงพอ'}</div>
+          <div class="detail-val">${v.valid_km > 0 ? `${formatNumber(v.valid_km)} กม.` : '-'}${v.km_per_plan !== null && v.km_per_plan !== undefined ? ` <span class="text-xs font-normal text-slate-500">(${formatNumber(v.km_per_plan, 2)} กม./งานเสร็จ)</span>` : ''} · ${v.km_per_liter ? `${formatNumber(v.km_per_liter, 2)} กม./ลิตร (${formatNumber(v.baht_per_km, 2)} ฿/กม.)` : 'ข้อมูลเลขไมล์ไม่เพียงพอ'}</div>
         </div>
         <div class="detail-item-full mt-2">
           <div class="detail-label mb-1.5">ประวัติการเติมน้ำมันล่าสุด (ser_fleet_card)</div>
@@ -260,6 +658,8 @@
       if (state.limitFilter === 'exceeded' && v.limit_status !== 'over_limit') return false;
       if (state.limitFilter === 'poor_eff' && v.kml_grade !== 'poor' && v.bpk_grade !== 'poor') return false;
       if (state.limitFilter === 'no_plan' && v.plans > 0) return false;
+      if (state.kmlGradeFilter && (v.kml_grade || 'none') !== state.kmlGradeFilter) return false;
+      if (state.bpkGradeFilter && (v.bpk_grade || 'none') !== state.bpkGradeFilter) return false;
       if (q) {
         const hay = v._searchText || `${v.car_id} ${v.plate} ${v.driver} ${v.branch} ${v.card_no}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -268,7 +668,7 @@
     });
 
     const sortKey = state.sortBy;
-    rows.sort((a, b) => (b[sortKey] ?? -1) - (a[sortKey] ?? -1));
+    rows.sort((a, b) => compareNullable(a[sortKey], b[sortKey], state.sortDir));
 
     state.filteredVehicles = rows;
     $('vehCountBadge').textContent = `แสดง ${formatNumber(rows.length)} คัน`;
@@ -320,7 +720,10 @@
           </td>
           <td class="text-right tabular-nums font-semibold text-slate-900">${formatNumber(v.total_amount, 0)}</td>
           <td class="text-right tabular-nums">${formatNumber(v.total_liters, 2)}</td>
-          <td class="text-right tabular-nums">${v.valid_km > 0 ? formatNumber(v.valid_km) : '<span class="text-slate-400">-</span>'}</td>
+          <td class="text-right tabular-nums">
+            <div>${v.valid_km > 0 ? formatNumber(v.valid_km) : '<span class="text-slate-400">-</span>'}</div>
+            ${v.km_per_plan !== null && v.km_per_plan !== undefined ? `<div class="cell-sub">${formatNumber(v.km_per_plan, 1)} กม./งาน</div>` : ''}
+          </td>
           <td class="text-right tabular-nums">${formatNumber(v.avg_price, 2)}</td>
           <td class="text-right tabular-nums font-bold text-rose-600">${v.cost_per_plan !== null ? formatNumber(v.cost_per_plan, 2) : '<span class="text-slate-400 font-normal">-</span>'}</td>
           <td class="${heatClass(v.kml_grade)}">${v.km_per_liter !== null ? formatNumber(v.km_per_liter, 2) : '-'}</td>
@@ -343,7 +746,10 @@
         </td>
         <td class="text-right">${formatNumber(sumAmount, 0)}</td>
         <td class="text-right">${formatNumber(sumLiters, 2)}</td>
-        <td class="text-right">${sumKm > 0 ? formatNumber(sumKm) : '-'}</td>
+        <td class="text-right">
+          <div>${sumKm > 0 ? formatNumber(sumKm) : '-'}</div>
+          ${sumKm > 0 && sumCompletedPlans > 0 ? `<div class="text-[11px] font-normal text-slate-500">${formatNumber(sumKm / sumCompletedPlans, 1)} กม./งาน</div>` : ''}
+        </td>
         <td class="text-right">${formatNumber(totalAvgPrice, 2)}</td>
         <td class="text-right text-rose-600">${totalCostPerJob !== null ? formatNumber(totalCostPerJob, 2) : '-'}</td>
         <td class="text-center">${totalKml !== null ? formatNumber(totalKml, 2) : '-'}</td>
@@ -357,11 +763,26 @@
     const rows = (state.data.vehicle_monthly || []).filter((r) => {
       if (state.plateFilter && r.plate_key !== state.plateFilter) return false;
       if (state.branch && r.branch !== state.branch) return false;
+      if (state.kmlGradeFilter && (r.kml_grade || 'none') !== state.kmlGradeFilter) return false;
+      if (state.bpkGradeFilter && (r.bpk_grade || 'none') !== state.bpkGradeFilter) return false;
       if (q) {
         const hay = `${r.car_id} ${r.plate} ${r.driver || ''} ${r.month} ${r.branch}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
+    });
+
+    const monthlyKeyMap = {
+      total_amount: 'amount',
+      total_liters: 'liters',
+      valid_km: 'distance_km',
+      limit_pct: 'amount',
+    };
+    const mSortKey = monthlyKeyMap[state.sortBy] || state.sortBy;
+    rows.sort((a, b) => {
+      const cmp = compareNullable(a[mSortKey], b[mSortKey], state.sortDir);
+      if (cmp !== 0) return cmp;
+      return compareNullable(a.month, b.month, 'desc');
     });
 
     state.filteredMonthly = rows;
@@ -411,7 +832,10 @@
           </td>
           <td class="text-right tabular-nums font-semibold text-slate-900">${formatNumber(r.amount, 0)}</td>
           <td class="text-right tabular-nums">${formatNumber(r.liters, 2)}</td>
-          <td class="text-right tabular-nums">${r.distance_km > 0 ? formatNumber(r.distance_km) : '-'}</td>
+          <td class="text-right tabular-nums">
+            <div>${r.distance_km > 0 ? formatNumber(r.distance_km) : '-'}</div>
+            ${r.km_per_plan !== null && r.km_per_plan !== undefined ? `<div class="cell-sub">${formatNumber(r.km_per_plan, 1)} กม./งาน</div>` : ''}
+          </td>
           <td class="text-right tabular-nums">${formatNumber(r.avg_price, 2)}</td>
           <td class="text-right tabular-nums font-bold text-rose-600">${r.cost_per_plan !== null ? formatNumber(r.cost_per_plan, 2) : '-'}</td>
           <td class="${heatClass(r.kml_grade)}">${r.km_per_liter !== null ? formatNumber(r.km_per_liter, 2) : '-'}</td>
@@ -434,7 +858,10 @@
         </td>
         <td class="text-right">${formatNumber(sumAmount, 0)}</td>
         <td class="text-right">${formatNumber(sumLiters, 2)}</td>
-        <td class="text-right">${sumKm > 0 ? formatNumber(sumKm) : '-'}</td>
+        <td class="text-right">
+          <div>${sumKm > 0 ? formatNumber(sumKm) : '-'}</div>
+          ${sumKm > 0 && sumCompletedPlans > 0 ? `<div class="text-[11px] font-normal text-slate-500">${formatNumber(sumKm / sumCompletedPlans, 1)} กม./งาน</div>` : ''}
+        </td>
         <td class="text-right">${formatNumber(totalAvgPrice, 2)}</td>
         <td class="text-right text-rose-600">${totalCostPerJob !== null ? formatNumber(totalCostPerJob, 2) : '-'}</td>
         <td class="text-center">${totalKml !== null ? formatNumber(totalKml, 2) : '-'}</td>
@@ -497,6 +924,27 @@
     `;
   }
 
+  function syncSortUi() {
+    const sel = $('vehSortSelect');
+    if (sel) {
+      const hasOpt = Array.from(sel.options).some((o) => o.value === state.sortBy);
+      if (hasOpt) sel.value = state.sortBy;
+    }
+    const dirLabel = $('vehSortDirLabel');
+    const dirIcon = $('vehSortDirIcon');
+    if (dirLabel) dirLabel.textContent = state.sortDir === 'asc' ? 'น้อย → มาก' : 'มาก → น้อย';
+    if (dirIcon) dirIcon.textContent = state.sortDir === 'asc' ? '↑' : '↓';
+
+    document.querySelectorAll('th.sortable-th[data-sort]').forEach((th) => {
+      const active = th.dataset.sort === state.sortBy;
+      th.classList.toggle('sort-active', active);
+      const ind = th.querySelector('.sort-ind');
+      if (ind) {
+        ind.textContent = active ? (state.sortDir === 'asc' ? '↑' : '↓') : '⇅';
+      }
+    });
+  }
+
   function renderActiveView() {
     if (!state.data) return;
     $('viewSummaryWrap').classList.toggle('hidden', state.view !== 'summary');
@@ -505,11 +953,108 @@
     $('vehFilterBar').classList.toggle('hidden', state.view === 'pivot');
     $('vehPlateFilter').classList.toggle('hidden', state.view !== 'monthly');
     $('vehLimitFilter').classList.toggle('hidden', state.view !== 'summary');
-    $('vehSortSelect').classList.toggle('hidden', state.view !== 'summary');
+    $('vehSortSelect').classList.toggle('hidden', state.view === 'pivot');
+    $('vehSortDirBtn')?.classList.toggle('hidden', state.view === 'pivot');
+    syncSortUi();
 
     if (state.view === 'summary') renderSummaryView();
     else if (state.view === 'monthly') renderMonthlyView();
     else renderPivotView();
+  }
+
+  function exportVehicleTrendChartPng() {
+    const chart = state.charts.trendLine;
+    const srcCanvas = $('vehicleTrendLineChart');
+    if (!chart || !srcCanvas || srcCanvas.width === 0 || srcCanvas.height === 0) return;
+
+    const cssW = srcCanvas.clientWidth || srcCanvas.width;
+    const cssH = srcCanvas.clientHeight || srcCanvas.height;
+    const scale = Math.max(2, srcCanvas.width / Math.max(1, cssW));
+
+    const padX = 28;
+    const headerH = 74;
+    const footerH = 30;
+    const outCssW = cssW + padX * 2;
+    const outCssH = cssH + headerH + footerH;
+
+    const out = document.createElement('canvas');
+    out.width = Math.round(outCssW * scale);
+    out.height = Math.round(outCssH * scale);
+    const ctx = out.getContext('2d');
+    if (!ctx) return;
+
+    ctx.scale(scale, scale);
+
+    // พื้นหลังสีขาว
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outCssW, outCssH);
+
+    // หัวข้อและคำอธิบายกราฟ
+    const title = 'กราฟเส้นแนวโน้มการใช้น้ำมัน & อัตราสิ้นเปลืองรายคัน';
+    const subtitle = $('vehTrendSubtitle')?.textContent?.trim() || '';
+    const metricLabels = {
+      amount: 'ค่าน้ำมัน (บาท)',
+      km_per_liter: 'อัตราสิ้นเปลือง (กม./ลิตร)',
+      baht_per_km: 'อัตราสิ้นเปลือง (บาท/กม.)',
+      cost_per_plan: 'ค่าเฉลี่ย/JOB (บาท)',
+      distance_km: 'ระยะทาง (กม.)',
+    };
+    const metricLabel = metricLabels[state.trendMetric] || '';
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '700 16px "IBM Plex Sans Thai", system-ui, sans-serif';
+    ctx.fillText(title, padX, 30);
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = '400 12px "IBM Plex Sans Thai", system-ui, sans-serif';
+    ctx.fillText(`${subtitle}${metricLabel ? ` · ตัวชี้วัด: ${metricLabel}` : ''}`, padX, 50);
+
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padX, headerH - 10);
+    ctx.lineTo(outCssW - padX, headerH - 10);
+    ctx.stroke();
+
+    // วาดกราฟลงบนพื้นหลังขาว
+    ctx.drawImage(srcCanvas, padX, headerH, cssW, cssH);
+
+    // ท้ายภาพ
+    const meta = state.data?.meta;
+    const periodInfo = meta ? `ช่วงข้อมูล ${meta.start_date} ถึง ${meta.end_date}` : '';
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '400 10.5px "IBM Plex Sans Thai", system-ui, sans-serif';
+    ctx.fillText(`Fleet Fuel Analytics · Bug Solutions${periodInfo ? ` · ${periodInfo}` : ''}`, padX, outCssH - 11);
+
+    // ตั้งชื่อไฟล์
+    let targetSlug = 'top5';
+    if (state.trendTarget === '__fleet__') {
+      targetSlug = 'fleet';
+    } else if (state.trendTarget !== '__top5__') {
+      const selVeh = (state.data?.vehicles || []).find((v) => v.plate_key === state.trendTarget);
+      targetSlug = (selVeh?.plate || state.trendTarget).replace(/[^\p{L}\p{N}_-]+/gu, '_');
+    }
+    const datePart = meta ? `${meta.start_date}_${meta.end_date}` : new Date().toISOString().slice(0, 10);
+    const filename = `vehicle_trend_${targetSlug}_${state.trendMetric}_${datePart}.png`;
+
+    const triggerDownload = (href, revoke) => {
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      if (revoke) setTimeout(() => URL.revokeObjectURL(href), 1000);
+    };
+
+    if (out.toBlob) {
+      out.toBlob((blob) => {
+        if (!blob) return;
+        triggerDownload(URL.createObjectURL(blob), true);
+      }, 'image/png');
+    } else {
+      triggerDownload(out.toDataURL('image/png'), false);
+    }
   }
 
   function exportCsv() {
@@ -560,9 +1105,10 @@
     });
     state.data = data;
     renderKpis(data);
+    populateDropdowns(data);
     renderLimitCompareChart(data);
     renderScatterChart(data);
-    populateDropdowns(data);
+    renderVehicleTrendLineChart(data);
     renderActiveView();
   }
 
@@ -614,10 +1160,77 @@
       state.limitFilter = e.target.value;
       renderActiveView();
     });
+    $('vehKmlGradeFilter')?.addEventListener('change', (e) => {
+      state.kmlGradeFilter = e.target.value;
+      e.target.classList.toggle('border-brand-600', Boolean(state.kmlGradeFilter));
+      e.target.classList.toggle('bg-brand-50', Boolean(state.kmlGradeFilter));
+      renderActiveView();
+    });
+    $('vehBpkGradeFilter')?.addEventListener('change', (e) => {
+      state.bpkGradeFilter = e.target.value;
+      e.target.classList.toggle('border-brand-600', Boolean(state.bpkGradeFilter));
+      e.target.classList.toggle('bg-brand-50', Boolean(state.bpkGradeFilter));
+      renderActiveView();
+    });
     $('vehSortSelect').addEventListener('change', (e) => {
       state.sortBy = e.target.value;
       renderActiveView();
     });
+    $('vehSortDirBtn')?.addEventListener('click', () => {
+      state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc';
+      renderActiveView();
+    });
+    document.querySelectorAll('th.sortable-th[data-sort]').forEach((th) => {
+      th.addEventListener('click', () => {
+        const key = th.dataset.sort;
+        if (state.sortBy === key) {
+          state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc';
+        } else {
+          state.sortBy = key;
+          state.sortDir = 'desc';
+        }
+        renderActiveView();
+      });
+    });
+    $('vehTrendTargetSelect')?.addEventListener('change', (e) => {
+      state.trendTarget = e.target.value;
+      if (state.data) renderVehicleTrendLineChart(state.data);
+    });
+    document.querySelectorAll('.veh-trend-metric-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.trendMetric = btn.dataset.metric;
+        document.querySelectorAll('.veh-trend-metric-tab').forEach((b) => b.classList.toggle('active', b === btn));
+        if (state.data) renderVehicleTrendLineChart(state.data);
+      });
+    });
+    $('vehTrendMonthBar')?.addEventListener('click', (e) => {
+      const allBtn = e.target.closest('.veh-trend-month-all');
+      if (allBtn) {
+        state.trendSelectedMonths = null;
+        if (state.data) renderVehicleTrendLineChart(state.data);
+        return;
+      }
+      const chip = e.target.closest('.veh-trend-month-chip[data-month]');
+      if (!chip) return;
+      const mk = chip.dataset.month;
+      const avail = state.trendAvailableMonths;
+      if (!avail.length) return;
+      if (state.trendSelectedMonths === null) {
+        const nextSet = new Set(avail);
+        if (nextSet.size > 1) nextSet.delete(mk);
+        state.trendSelectedMonths = nextSet;
+      } else {
+        const nextSet = new Set(state.trendSelectedMonths);
+        if (nextSet.has(mk)) {
+          if (nextSet.size > 1) nextSet.delete(mk);
+        } else {
+          nextSet.add(mk);
+        }
+        state.trendSelectedMonths = nextSet.size >= avail.length ? null : nextSet;
+      }
+      if (state.data) renderVehicleTrendLineChart(state.data);
+    });
+    $('exportVehTrendPngBtn')?.addEventListener('click', exportVehicleTrendChartPng);
     $('exportVehCsvBtn').addEventListener('click', exportCsv);
 
     initShell(loadPage);

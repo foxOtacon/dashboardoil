@@ -66,6 +66,39 @@ renderLayoutStart([
   </div>
 </section>
 
+<!-- Vehicle Trend Line Chart -->
+<section class="bg-white rounded-2xl border border-slate-200/80 shadow-xs flex flex-col" aria-label="กราฟเส้นแนวโน้มการใช้น้ำมันรายคัน">
+  <div class="px-5 pt-5 pb-3 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+    <div class="min-w-0">
+      <h2 class="text-base font-semibold text-slate-900">กราฟเส้นแนวโน้มการใช้น้ำมัน & อัตราสิ้นเปลืองรายคัน</h2>
+      <p id="vehTrendSubtitle" class="text-xs text-slate-500 mt-0.5">ติดตามแนวโน้มรายเดือนของแต่ละคัน เปรียบเทียบ Top 5 หรือเลือกดูรายทะเบียน</p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <select id="vehTrendTargetSelect" aria-label="เลือกรถสำหรับกราฟเส้น" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs sm:text-sm text-slate-700 focus:border-brand-600 outline-none cursor-pointer max-w-full sm:max-w-[260px]">
+        <option value="__top5__">เปรียบเทียบ Top 5 รถใช้น้ำมันสูงสุด</option>
+        <option value="__fleet__">ภาพรวมฟลีท (ทุกคัน)</option>
+      </select>
+      <div class="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200/70 overflow-x-auto no-scrollbar">
+        <button type="button" class="mini-tab veh-trend-metric-tab active px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap" data-metric="amount">ค่าน้ำมัน (฿)</button>
+        <button type="button" class="mini-tab veh-trend-metric-tab px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap" data-metric="km_per_liter">กม./ลิตร</button>
+        <button type="button" class="mini-tab veh-trend-metric-tab px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap" data-metric="baht_per_km">บาท/กม.</button>
+        <button type="button" class="mini-tab veh-trend-metric-tab px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap" data-metric="cost_per_plan">บาท/JOB</button>
+        <button type="button" class="mini-tab veh-trend-metric-tab px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap" data-metric="distance_km">ระยะทาง (กม.)</button>
+      </div>
+      <button id="exportVehTrendPngBtn" type="button" title="บันทึกรูปกราฟเป็นไฟล์ PNG" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+        ส่งออกรูป PNG
+      </button>
+    </div>
+  </div>
+  <div id="vehTrendMonthBar" class="hidden px-5 pb-3 flex items-center gap-1.5 flex-wrap"></div>
+  <div class="px-5 pb-5 flex-1">
+    <div class="relative h-72 w-full">
+      <canvas id="vehicleTrendLineChart"></canvas>
+    </div>
+  </div>
+</section>
+
 <!-- Multi-View Report Section (Summary / Monthly / Pivot) -->
 <section class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
   <div class="px-5 pt-5 pb-4 flex items-center justify-between gap-3 flex-wrap">
@@ -118,17 +151,41 @@ renderLayoutStart([
         <option value="">ทุกสถานะวงเงิน</option>
         <option value="over_limit">เกิน/ใกล้เต็ม (≥85%)</option>
         <option value="exceeded">เกินวงเงิน (≥100%)</option>
-        <option value="poor_eff">อัตราสิ้นเปลืองปรับปรุง</option>
         <option value="no_plan">ไม่มีแผนงานบริการ</option>
       </select>
 
-      <select id="vehSortSelect" aria-label="เรียงลำดับ" class="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm text-slate-700 focus:border-brand-600 outline-none cursor-pointer">
-        <option value="total_amount">เรียงตาม: ค่าน้ำมันสูงสุด</option>
-        <option value="limit_pct">เรียงตาม: % วงเงินสูงสุด</option>
-        <option value="cost_per_plan">เรียงตาม: ค่าเฉลี่ย/JOB สูงสุด</option>
-        <option value="plans">เรียงตาม: จำนวนงานมากสุด</option>
-        <option value="km_per_liter">เรียงตาม: กม./ลิตร (ประหยัดสุด)</option>
+      <select id="vehKmlGradeFilter" aria-label="กรองอัตราสิ้นเปลือง กม./ลิตร" class="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm text-slate-700 focus:border-brand-600 outline-none cursor-pointer">
+        <option value="">กม./ลิตร: ทั้งหมด</option>
+        <option value="excellent">กม./ลิตร: ดีมาก (&gt; 13.0)</option>
+        <option value="good">กม./ลิตร: ดี (11.0 – 12.9)</option>
+        <option value="fair">กม./ลิตร: พอใช้ (9.0 – 10.9)</option>
+        <option value="poor">กม./ลิตร: ปรับปรุง (&lt; 9.0)</option>
+        <option value="none">กม./ลิตร: ไม่มีข้อมูล (-)</option>
       </select>
+
+      <select id="vehBpkGradeFilter" aria-label="กรองอัตราสิ้นเปลือง บาท/กม." class="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm text-slate-700 focus:border-brand-600 outline-none cursor-pointer">
+        <option value="">บาท/กม.: ทั้งหมด</option>
+        <option value="excellent">บาท/กม.: ดีมาก (&lt; 2.60)</option>
+        <option value="good">บาท/กม.: ดี (2.60 – 3.10)</option>
+        <option value="fair">บาท/กม.: พอใช้ (3.11 – 3.80)</option>
+        <option value="poor">บาท/กม.: ปรับปรุง (&gt; 3.80)</option>
+        <option value="none">บาท/กม.: ไม่มีข้อมูล (-)</option>
+      </select>
+
+      <select id="vehSortSelect" aria-label="เรียงลำดับ" class="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm text-slate-700 focus:border-brand-600 outline-none cursor-pointer">
+        <option value="total_amount">เรียงตาม: ค่าน้ำมัน</option>
+        <option value="km_per_liter">เรียงตาม: อัตราสิ้นเปลือง (กม./ลิตร)</option>
+        <option value="baht_per_km">เรียงตาม: อัตราสิ้นเปลือง (บาท/กม.)</option>
+        <option value="cost_per_plan">เรียงตาม: ค่าเฉลี่ย/JOB</option>
+        <option value="plans">เรียงตาม: จำนวนงาน</option>
+        <option value="valid_km">เรียงตาม: ระยะทาง (กม.)</option>
+        <option value="limit_pct">เรียงตาม: % วงเงินบัตร</option>
+      </select>
+
+      <button id="vehSortDirBtn" type="button" title="สลับลำดับ มาก→น้อย / น้อย→มาก" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs sm:text-sm font-medium text-slate-700 transition-colors cursor-pointer whitespace-nowrap">
+        <span id="vehSortDirLabel">มาก → น้อย</span>
+        <span id="vehSortDirIcon" class="font-bold text-brand-600">↓</span>
+      </button>
     </div>
   </div>
 
@@ -139,15 +196,15 @@ renderLayoutStart([
         <tr>
           <th>CAR ID</th>
           <th>ทะเบียนรถยนต์</th>
-          <th class="text-right">วงเงินบัตร/เดือน</th>
-          <th class="text-right">จำนวนงาน</th>
-          <th class="text-right">ค่าน้ำมันที่เติม</th>
-          <th class="text-right">จำนวนลิตร</th>
-          <th class="text-right">ระยะทาง (กม.)</th>
-          <th class="text-right">เฉลี่ย/ลิตร</th>
-          <th class="text-right">ค่าเฉลี่ย/JOB</th>
-          <th class="text-center">อัตราสิ้นเปลือง<br>[กม./ลิตร]</th>
-          <th class="text-center">อัตราสิ้นเปลือง<br>[บาท/กม.]</th>
+          <th class="text-right sortable-th" data-sort="monthly_limit">วงเงินบัตร/เดือน<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="plans">จำนวนงาน<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="total_amount">ค่าน้ำมันที่เติม<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="total_liters">จำนวนลิตร<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="valid_km">ระยะทาง (กม.)<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="avg_price">เฉลี่ย/ลิตร<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="cost_per_plan">ค่าเฉลี่ย/JOB<span class="sort-ind">⇅</span></th>
+          <th class="text-center sortable-th" data-sort="km_per_liter">อัตราสิ้นเปลือง<br>[กม./ลิตร]<span class="sort-ind">⇅</span></th>
+          <th class="text-center sortable-th" data-sort="baht_per_km">อัตราสิ้นเปลือง<br>[บาท/กม.]<span class="sort-ind">⇅</span></th>
         </tr>
       </thead>
       <tbody id="vehiclesTableBody">
@@ -164,16 +221,16 @@ renderLayoutStart([
         <tr>
           <th>CAR ID</th>
           <th>ทะเบียนรถยนต์</th>
-          <th>ประจำเดือน</th>
-          <th class="text-right">วงเงินบัตร/เดือน</th>
-          <th class="text-right">จำนวนงาน/เดือน</th>
-          <th class="text-right">ค่าน้ำมัน/เดือน</th>
-          <th class="text-right">จำนวนลิตร/เดือน</th>
-          <th class="text-right">ระยะทาง/เดือน</th>
-          <th class="text-right">เฉลี่ย/ลิตร</th>
-          <th class="text-right">ค่าเฉลี่ย/JOB</th>
-          <th class="text-center">อัตราสิ้นเปลือง<br>[กม./ลิตร]</th>
-          <th class="text-center">อัตราสิ้นเปลือง<br>[บาท/กม.]</th>
+          <th class="sortable-th" data-sort="month">ประจำเดือน<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="monthly_limit">วงเงินบัตร/เดือน<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="plans">จำนวนงาน/เดือน<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="total_amount">ค่าน้ำมัน/เดือน<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="total_liters">จำนวนลิตร/เดือน<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="valid_km">ระยะทาง/เดือน<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="avg_price">เฉลี่ย/ลิตร<span class="sort-ind">⇅</span></th>
+          <th class="text-right sortable-th" data-sort="cost_per_plan">ค่าเฉลี่ย/JOB<span class="sort-ind">⇅</span></th>
+          <th class="text-center sortable-th" data-sort="km_per_liter">อัตราสิ้นเปลือง<br>[กม./ลิตร]<span class="sort-ind">⇅</span></th>
+          <th class="text-center sortable-th" data-sort="baht_per_km">อัตราสิ้นเปลือง<br>[บาท/กม.]<span class="sort-ind">⇅</span></th>
         </tr>
       </thead>
       <tbody id="monthlyTableBody">

@@ -8,6 +8,7 @@ declare(strict_types=1);
 $allowedPages = [
     'index' => 'index.php',
     'vehicles' => 'vehicles.php',
+    'persons' => 'persons.php',
     'transactions' => 'transactions.php',
     'import' => 'import.php',
 ];

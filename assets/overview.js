@@ -339,8 +339,8 @@
           <div class="detail-val">${formatNumber(v.plans)} งาน (เสร็จ ${formatNumber(v.completed_plans)}) · ${v.cost_per_plan !== null ? `${formatBaht(v.cost_per_plan, 0)}/งาน` : '-'}</div>
         </div>
         <div>
-          <div class="detail-label">อัตราสิ้นเปลือง (จากเลขไมล์)</div>
-          <div class="detail-val">${v.km_per_liter ? `${formatNumber(v.km_per_liter, 2)} กม./ลิตร (${formatNumber(v.baht_per_km, 2)} ฿/กม.)` : 'ข้อมูลเลขไมล์ไม่เพียงพอ'}</div>
+          <div class="detail-label">ระยะทางและอัตราสิ้นเปลือง</div>
+          <div class="detail-val">${v.valid_km > 0 ? `${formatNumber(v.valid_km)} กม.` : '-'}${v.km_per_plan !== null && v.km_per_plan !== undefined ? ` <span class="text-xs font-normal text-slate-500">(${formatNumber(v.km_per_plan, 2)} กม./งานเสร็จ)</span>` : ''} · ${v.km_per_liter ? `${formatNumber(v.km_per_liter, 2)} กม./ลิตร (${formatNumber(v.baht_per_km, 2)} ฿/กม.)` : 'ข้อมูลเลขไมล์ไม่เพียงพอ'}</div>
         </div>
         <div class="detail-item-full mt-2">
           <div class="detail-label mb-1.5">ประวัติการเติมน้ำมันล่าสุด</div>

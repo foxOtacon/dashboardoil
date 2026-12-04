@@ -20,7 +20,7 @@ function renderLayoutStart(array $opts): void
     $heading = htmlspecialchars($opts['heading'], ENT_QUOTES, 'UTF-8');
     $scriptPath = (string)$opts['script'];
     $hidePeriod = !empty($opts['hide_period_filter']);
-    $needsCharts = in_array($active, ['overview', 'vehicles'], true);
+    $needsCharts = in_array($active, ['overview', 'vehicles', 'persons'], true);
 
     $rootDir = dirname(__DIR__);
     $assetUrl = static function (string $relPath) use ($rootDir): string {
@@ -49,6 +49,13 @@ function renderLayoutStart(array $opts): void
                     'label' => 'วิเคราะห์รายคัน',
                     'desc' => 'วงเงินบัตร & คุ้มค่างานบริการ',
                     'icon' => '<path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/><circle cx="7" cy="17" r="2"/><path d="M9 17h6"/><circle cx="17" cy="17" r="2"/>',
+                ],
+                [
+                    'key' => 'persons',
+                    'href' => 'persons.php',
+                    'label' => 'วิเคราะห์รายบุคคล',
+                    'desc' => 'ค่าน้ำมัน, งานบริการ & ประสิทธิภาพ',
+                    'icon' => '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
                 ],
                 [
                     'key' => 'transactions',
@@ -198,8 +205,9 @@ function renderLayoutStart(array $opts): void
           <?php if (!$hidePeriod): ?>
           <div class="flex items-center gap-2 sm:gap-2.5 w-full sm:w-auto">
             <!-- Segmented Period Filter -->
-            <div class="w-full sm:w-auto grid grid-cols-5 sm:inline-flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200/70" role="group" aria-label="เลือกช่วงเวลา">
+            <div class="w-full sm:w-auto grid grid-cols-3 sm:inline-flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200/70" role="group" aria-label="เลือกช่วงเวลา">
               <button type="button" class="range-btn active px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all text-center" data-range="latest_month">เดือนล่าสุด</button>
+              <button type="button" class="range-btn px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all text-center" data-range="month">เลือกเดือน</button>
               <button type="button" class="range-btn px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all text-center" data-range="3m">3 เดือน</button>
               <button type="button" class="range-btn px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all text-center" data-range="6m">6 เดือน</button>
               <button type="button" class="range-btn px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all text-center" data-range="ytd">ปีนี้</button>
@@ -215,6 +223,38 @@ function renderLayoutStart(array $opts): void
             </button>
           </div>
           <?php endif; ?>
+        </div>
+
+        <!-- Month Picker Bar -->
+        <?php
+          $curYear = (int)date('Y');
+          $thaiFullMonths = [
+            1 => 'มกราคม', 2 => 'กุมภาพันธ์', 3 => 'มีนาคม', 4 => 'เมษายน',
+            5 => 'พฤษภาคม', 6 => 'มิถุนายน', 7 => 'กรกฎาคม', 8 => 'สิงหาคม',
+            9 => 'กันยายน', 10 => 'ตุลาคม', 11 => 'พฤศจิกายน', 12 => 'ธันวาคม',
+          ];
+        ?>
+        <div id="monthPickerBar" class="hidden border-t border-slate-100 bg-slate-50/95">
+          <div class="max-w-[1440px] mx-auto px-3.5 sm:px-6 lg:px-8 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-end gap-2">
+            <span class="text-xs font-medium text-slate-500 hidden sm:inline">เลือกประจำเดือน:</span>
+            <div class="flex items-center gap-2 w-full sm:w-auto">
+              <button id="prevMonthBtn" type="button" title="เดือนก่อนหน้า" class="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 grid place-items-center shrink-0 cursor-pointer">&lsaquo;</button>
+              <select id="monthPickerMonth" aria-label="เลือกเดือน" class="flex-1 sm:flex-none px-2.5 sm:px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs sm:text-sm text-slate-700 focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none cursor-pointer">
+                <?php foreach ($thaiFullMonths as $mNum => $mName): ?>
+                  <option value="<?= sprintf('%02d', $mNum) ?>" <?= $mNum === (int)date('n') ? 'selected' : '' ?>><?= $mName ?></option>
+                <?php endforeach; ?>
+              </select>
+              <select id="monthPickerYear" aria-label="เลือกปี" class="px-2.5 sm:px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs sm:text-sm text-slate-700 focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none cursor-pointer">
+                <?php for ($y = $curYear; $y >= $curYear - 4; $y--): ?>
+                  <option value="<?= $y ?>" <?= $y === $curYear ? 'selected' : '' ?>><?= $y + 543 ?></option>
+                <?php endfor; ?>
+              </select>
+              <button id="nextMonthBtn" type="button" title="เดือนถัดไป" class="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 grid place-items-center shrink-0 cursor-pointer">&rsaquo;</button>
+              <button id="applyMonthBtn" type="button" class="px-3.5 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer shrink-0">
+                ดูข้อมูล
+              </button>
+            </div>
+          </div>
         </div>
 
         <!-- Custom Date Range Bar -->
@@ -263,6 +303,12 @@ function renderLayoutEnd(bool $hasModal = true, string $modalTitle = 'ราย�
             'icon' => '<path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/><circle cx="7" cy="17" r="2"/><path d="M9 17h6"/><circle cx="17" cy="17" r="2"/>',
         ],
         [
+            'href' => 'persons.php',
+            'label' => 'รายบุคคล',
+            'active' => ($currentScript === 'persons.php' || $pageParam === 'persons'),
+            'icon' => '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+        ],
+        [
             'href' => 'transactions.php',
             'label' => 'รายการเติม',
             'active' => ($currentScript === 'transactions.php' || $pageParam === 'transactions'),
@@ -282,7 +328,7 @@ function renderLayoutEnd(bool $hasModal = true, string $modalTitle = 'ราย�
 
   <!-- Mobile Bottom Navigation Bar -->
   <nav class="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200/90 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] mobile-bottom-nav" aria-label="เมนูนำทางมือถือ">
-    <div class="grid grid-cols-4 h-16 max-w-lg mx-auto px-1">
+    <div class="grid grid-cols-5 h-16 max-w-lg mx-auto px-1">
       <?php foreach ($bottomItems as $b): ?>
         <a href="<?= $b['href'] ?>" class="flex flex-col items-center justify-center gap-1 rounded-xl transition-colors <?= $b['active'] ? 'text-brand-600 font-semibold' : 'text-slate-500 hover:text-slate-900 font-medium' ?>">
           <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="<?= $b['active'] ? '2.3' : '1.9' ?>" stroke-linecap="round" stroke-linejoin="round"><?= $b['icon'] ?></svg>

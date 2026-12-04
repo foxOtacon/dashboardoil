@@ -160,6 +160,34 @@ table.data-table thead th {
   border-bottom: 1px solid #e2e8f0;
   white-space: nowrap;
 }
+table.data-table thead th.sortable-th {
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+table.data-table thead th.sortable-th:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+table.data-table thead th.sortable-th.sort-active {
+  color: #0d6b57;
+  background: #ecfdf5;
+}
+.sort-ind {
+  display: inline-block;
+  margin-left: 4px;
+  font-size: 11px;
+  opacity: 0.45;
+  vertical-align: middle;
+}
+th.sortable-th:hover .sort-ind {
+  opacity: 0.8;
+}
+th.sortable-th.sort-active .sort-ind {
+  opacity: 1;
+  color: #0d6b57;
+  font-weight: 700;
+}
 table.data-table tbody td {
   padding: 13px 16px;
   border-bottom: 1px solid #f1f5f9;

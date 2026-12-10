@@ -1354,7 +1354,65 @@
     fetchAuditData(false);
   }
 
+  function initFloatingTooltips() {
+    let tipEl = $('auditFloatingTip');
+    if (!tipEl) {
+      tipEl = document.createElement('div');
+      tipEl.id = 'auditFloatingTip';
+      tipEl.className = 'audit-floating-tip';
+      tipEl.setAttribute('role', 'tooltip');
+      document.body.appendChild(tipEl);
+    }
+
+    const hideTip = () => {
+      tipEl.classList.remove('show');
+    };
+
+    const showTip = (target) => {
+      const text = target?.getAttribute('data-tip');
+      if (!text) return;
+      tipEl.textContent = text;
+      tipEl.style.left = '-9999px';
+      tipEl.style.top = '-9999px';
+      tipEl.classList.add('show');
+
+      const rect = target.getBoundingClientRect();
+      const tipRect = tipEl.getBoundingClientRect();
+      const margin = 10;
+
+      let left = rect.left + (rect.width / 2) - (tipRect.width / 2);
+      left = Math.max(margin, Math.min(window.innerWidth - tipRect.width - margin, left));
+
+      let top = rect.top - tipRect.height - 8;
+      if (top < margin) {
+        top = rect.bottom + 8;
+      }
+
+      tipEl.style.left = `${Math.round(left)}px`;
+      tipEl.style.top = `${Math.round(top)}px`;
+    };
+
+    document.addEventListener('mouseover', (e) => {
+      const t = e.target.closest?.('.audit-tip[data-tip]');
+      if (t) showTip(t);
+    });
+    document.addEventListener('mouseout', (e) => {
+      const t = e.target.closest?.('.audit-tip[data-tip]');
+      if (t) hideTip();
+    });
+    document.addEventListener('focusin', (e) => {
+      const t = e.target.closest?.('.audit-tip[data-tip]');
+      if (t) showTip(t);
+    });
+    document.addEventListener('focusout', (e) => {
+      const t = e.target.closest?.('.audit-tip[data-tip]');
+      if (t) hideTip();
+    });
+    window.addEventListener('scroll', hideTip, true);
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
+    initFloatingTooltips();
     // Sidebar mobile drawer & Modal close handlers
     const sidebar = $('sidebar');
     const backdrop = $('sidebarBackdrop');

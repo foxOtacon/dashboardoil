@@ -587,9 +587,8 @@ tr:hover .dist-edit-icon,
   }
 }
 
-/* Audit Formula Tooltip (? badge) */
+/* Audit Formula Tooltip (? badge + fixed floating popover) */
 .audit-tip {
-  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -603,6 +602,7 @@ tr:hover .dist-edit-icon,
   cursor: help;
   flex-shrink: 0;
   vertical-align: middle;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 .audit-tip:hover,
 .audit-tip:focus {
@@ -610,30 +610,24 @@ tr:hover .dist-edit-icon,
   color: #ffffff;
   outline: none;
 }
-.audit-tip::after {
-  content: attr(data-tip);
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% + 8px);
-  transform: translateX(-50%);
-  width: 240px;
-  padding: 8px 10px;
+.audit-floating-tip {
+  position: fixed;
+  z-index: 95;
+  max-width: 270px;
+  padding: 8px 11px;
   border-radius: 10px;
   background: #0f172a;
   color: #f8fafc;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 400;
-  line-height: 1.45;
+  line-height: 1.5;
   text-align: left;
-  white-space: normal;
-  box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.35);
-  opacity: 0;
+  box-shadow: 0 12px 28px -6px rgba(15, 23, 42, 0.38);
   pointer-events: none;
-  transition: opacity 0.14s ease;
-  z-index: 80;
+  opacity: 0;
+  transition: opacity 0.12s ease;
 }
-.audit-tip:hover::after,
-.audit-tip:focus::after {
+.audit-floating-tip.show {
   opacity: 1;
 }
 

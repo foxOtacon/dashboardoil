@@ -17,6 +17,7 @@ header('Content-Type: application/json; charset=utf-8');
 
 require_once dirname(__DIR__) . '/DatabaseClient.php';
 require_once dirname(__DIR__) . '/includes/cache.php';
+require_once dirname(__DIR__) . '/includes/distance_overrides.php';
 
 function cleanStr($value): string
 {
@@ -403,7 +404,7 @@ try {
     $cacheSuffix = $range === 'custom'
         ? ($rawStartParam . '|' . $rawEndParam)
         : ($range === 'month' ? $rawMonthParam : '');
-    $cacheKey = 'fuel_v9|' . $range . '|' . $cacheSuffix;
+    $cacheKey = 'fuel_v10|' . $range . '|' . $cacheSuffix;
     if (!$forceRefresh) {
         $cached = FuelCache::get($cacheKey, 180);
         if ($cached !== null) {
@@ -421,6 +422,7 @@ try {
     }
 
     $db = DatabaseClient::fromConfig(dirname(__DIR__) . '/config.php');
+    $distanceOverrides = DistanceOverrideStore::loadAll($db);
 
     $txnDateCol = DatabaseClient::col('วันที่ทำรายการ');
     $latestRow = $db->select('ser_fleet_card', [
@@ -516,6 +518,18 @@ try {
     $startDate = $startDt->format('Y-m-d');
     $endDate = $endDt->format('Y-m-d');
     $totalDays = (int)$startDt->diff($endDt)->days + 1;
+
+    $singleFullMonthKey = '';
+    if (
+        strlen($startDate) === 10 &&
+        strlen($endDate) === 10 &&
+        substr($startDate, 0, 7) === substr($endDate, 0, 7) &&
+        substr($startDate, 8, 2) === '01' &&
+        $endDate === lastDayOfMonth(substr($startDate, 0, 7))
+    ) {
+        $singleFullMonthKey = substr($startDate, 0, 7);
+    }
+    $customRangePeriodKey = $singleFullMonthKey === '' ? ('range:' . $startDate . '..' . $endDate) : '';
 
     // 1) เตรียมช่วงเวลาทั้งหมด (หลัก + เปรียบเทียบก่อนหน้า + ฐานเลขไมล์ 45 วัน + เปรียบเทียบ 3 เดือน)
     //    แล้วรวมยิงแบบขนาน (Parallel) โดยไม่ดึงช่วงวันที่ซ้ำซ้อนกัน
@@ -1232,8 +1246,14 @@ try {
                 'fuel_types' => [],
                 'monthly_spend' => [],
                 'valid_km' => 0.0,
+                'auto_km' => 0.0,
+                'auto_km_liters' => 0.0,
+                'auto_km_cost' => 0.0,
                 'valid_km_liters' => 0.0,
                 'valid_km_cost' => 0.0,
+                'has_manual_distance' => false,
+                'is_range_manual_distance' => false,
+                'manual_months' => [],
                 'missing_odo_count' => 0,
                 'same_day_repeat_count' => 0,
                 'no_plan_txn_count' => 0,
@@ -1268,8 +1288,12 @@ try {
                 'liters' => 0.0,
                 'txns' => 0,
                 'valid_km' => 0.0,
+                'auto_km' => 0.0,
+                'auto_km_liters' => 0.0,
+                'auto_km_cost' => 0.0,
                 'valid_km_liters' => 0.0,
                 'valid_km_cost' => 0.0,
+                'is_manual_distance' => false,
             ];
         }
         if ($txnMonth !== '' && $monthlyLimit > 0) {
@@ -1441,6 +1465,7 @@ try {
                     'valid_km' => 0.0,
                     'valid_km_liters' => 0.0,
                     'valid_km_cost' => 0.0,
+                    'has_manual_distance' => false,
                     'missing_odo_count' => 0,
                     'same_day_repeat_count' => 0,
                     'no_plan_txn_count' => 0,
@@ -1522,6 +1547,7 @@ try {
                         'valid_km' => 0.0,
                         'valid_km_liters' => 0.0,
                         'valid_km_cost' => 0.0,
+                        'has_manual_distance' => false,
                         'flagged_txns_count' => 0,
                     ];
                 }
@@ -1555,6 +1581,7 @@ try {
                     'valid_km' => 0.0,
                     'valid_km_liters' => 0.0,
                     'valid_km_cost' => 0.0,
+                    'has_manual_distance' => false,
                 ];
             }
             $personVehicleMap[$pvMapKey]['amount'] += $amount;
@@ -1609,22 +1636,63 @@ try {
         ];
     }
 
-    // นำผลลัพธ์ระยะทางและอัตราสิ้นเปลืองรายเดือน (บิลแรกเดือนถัดไป - บิลแรกเดือนนี้) มาผูกเข้ากับรายเดือน, รายคัน และภาพรวมฟลีท
+    // นำผลลัพธ์ระยะทางและอัตราสิ้นเปลืองรายเดือน (บิลแรกเดือนถัดไป - บิลแรกเดือนนี้ หรือค่าที่ผู้ใช้กรอกเอง) มาผูกเข้ากับรายเดือน, รายคัน และภาพรวมฟลีท
+    $fleetHasManualDistance = false;
     foreach ($vehicleMonthlyMap as $vmKey => $vm) {
         $eff = $mainMonthlyEffByPlate[$vm['plate_key']][$vm['month']] ?? null;
-        if ($eff !== null && $eff['valid_km'] > 0) {
-            $vehicleMonthlyMap[$vmKey]['valid_km'] = $eff['valid_km'];
-            $vehicleMonthlyMap[$vmKey]['valid_km_liters'] = $eff['valid_km_liters'];
-            $vehicleMonthlyMap[$vmKey]['valid_km_cost'] = $eff['valid_km_cost'];
-            $vehicleMonthlyMap[$vmKey]['distance_mode'] = $eff['distance_mode'];
+        $autoKm = ($eff !== null && $eff['valid_km'] > 0) ? (float)$eff['valid_km'] : 0.0;
+        $autoLiters = ($eff !== null && $eff['valid_km'] > 0) ? (float)$eff['valid_km_liters'] : 0.0;
+        $autoCost = ($eff !== null && $eff['valid_km'] > 0) ? (float)$eff['valid_km_cost'] : 0.0;
+        $vehicleMonthlyMap[$vmKey]['auto_km'] = $autoKm;
+        $vehicleMonthlyMap[$vmKey]['auto_km_liters'] = $autoLiters;
+        $vehicleMonthlyMap[$vmKey]['auto_km_cost'] = $autoCost;
+        if (isset($vehiclesMap[$vm['plate_key']])) {
+            $vehiclesMap[$vm['plate_key']]['auto_km'] += $autoKm;
+            $vehiclesMap[$vm['plate_key']]['auto_km_liters'] += $autoLiters;
+            $vehiclesMap[$vm['plate_key']]['auto_km_cost'] += $autoCost;
+        }
+
+        $ovKey = DistanceOverrideStore::makeCompositeKey($vm['plate_key'], $vm['month']);
+        $manualOv = $distanceOverrides[$ovKey] ?? null;
+
+        $effKm = 0.0;
+        $effLiters = 0.0;
+        $effCost = 0.0;
+        $effMode = 'none';
+        $isManual = false;
+
+        if ($manualOv !== null && (float)$manualOv['distance_km'] > 0.0) {
+            $effKm = (float)$manualOv['distance_km'];
+            $effLiters = (float)$vm['liters'];
+            $effCost = (float)$vm['amount'];
+            $effMode = 'manual';
+            $isManual = true;
+            $fleetHasManualDistance = true;
+        } elseif ($eff !== null && $eff['valid_km'] > 0) {
+            $effKm = (float)$eff['valid_km'];
+            $effLiters = (float)$eff['valid_km_liters'];
+            $effCost = (float)$eff['valid_km_cost'];
+            $effMode = (string)$eff['distance_mode'];
+        }
+
+        if ($effKm > 0.0) {
+            $vehicleMonthlyMap[$vmKey]['valid_km'] = $effKm;
+            $vehicleMonthlyMap[$vmKey]['valid_km_liters'] = $effLiters;
+            $vehicleMonthlyMap[$vmKey]['valid_km_cost'] = $effCost;
+            $vehicleMonthlyMap[$vmKey]['distance_mode'] = $effMode;
+            $vehicleMonthlyMap[$vmKey]['is_manual_distance'] = $isManual;
             if (isset($vehiclesMap[$vm['plate_key']])) {
-                $vehiclesMap[$vm['plate_key']]['valid_km'] += $eff['valid_km'];
-                $vehiclesMap[$vm['plate_key']]['valid_km_liters'] += $eff['valid_km_liters'];
-                $vehiclesMap[$vm['plate_key']]['valid_km_cost'] += $eff['valid_km_cost'];
+                $vehiclesMap[$vm['plate_key']]['valid_km'] += $effKm;
+                $vehiclesMap[$vm['plate_key']]['valid_km_liters'] += $effLiters;
+                $vehiclesMap[$vm['plate_key']]['valid_km_cost'] += $effCost;
+                if ($isManual) {
+                    $vehiclesMap[$vm['plate_key']]['has_manual_distance'] = true;
+                    $vehiclesMap[$vm['plate_key']]['manual_months'][] = $vm['month'];
+                }
             }
-            $fleetValidKm += $eff['valid_km'];
-            $fleetValidLiters += $eff['valid_km_liters'];
-            $fleetValidCost += $eff['valid_km_cost'];
+            $fleetValidKm += $effKm;
+            $fleetValidLiters += $effLiters;
+            $fleetValidCost += $effCost;
 
             // แบ่งปันระยะทางและฐานคำนวณอัตราสิ้นเปลืองรายเดือนของรถคันนี้ไปยังผู้ใช้งานจริงตามสัดส่วนน้ำมันที่ใช้ในเดือนนั้น
             if (!isset($excludedSummaryPlates[$vm['plate_key']])) {
@@ -1640,31 +1708,69 @@ try {
                             continue;
                         }
                         $share = $w / $weightSum;
-                        $shareKm = $eff['valid_km'] * $share;
-                        $shareLiters = $eff['valid_km_liters'] * $share;
-                        $shareCost = $eff['valid_km_cost'] * $share;
+                        $shareKm = $effKm * $share;
+                        $shareLiters = $effLiters * $share;
+                        $shareCost = $effCost * $share;
                         if (isset($personsMap[$pName])) {
                             $personsMap[$pName]['valid_km'] += $shareKm;
                             $personsMap[$pName]['valid_km_liters'] += $shareLiters;
                             $personsMap[$pName]['valid_km_cost'] += $shareCost;
+                            if ($isManual) {
+                                $personsMap[$pName]['has_manual_distance'] = true;
+                            }
                         }
                         $pmPersKey = $pName . '|' . $vm['month'];
                         if (isset($personMonthlyMap[$pmPersKey])) {
                             $personMonthlyMap[$pmPersKey]['valid_km'] += $shareKm;
                             $personMonthlyMap[$pmPersKey]['valid_km_liters'] += $shareLiters;
                             $personMonthlyMap[$pmPersKey]['valid_km_cost'] += $shareCost;
+                            if ($isManual) {
+                                $personMonthlyMap[$pmPersKey]['has_manual_distance'] = true;
+                            }
                         }
                         $pvMapKey = $pName . '|' . $vm['plate_key'];
                         if (isset($personVehicleMap[$pvMapKey])) {
                             $personVehicleMap[$pvMapKey]['valid_km'] += $shareKm;
                             $personVehicleMap[$pvMapKey]['valid_km_liters'] += $shareLiters;
                             $personVehicleMap[$pvMapKey]['valid_km_cost'] += $shareCost;
+                            if ($isManual) {
+                                $personVehicleMap[$pvMapKey]['has_manual_distance'] = true;
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    // กรณีเลือกช่วงวันกำหนดเอง (ที่ไม่ตรงกับเดือนปฏิทินเต็ม 1 เดือน) และมีการกำหนดระยะทางเองเฉพาะช่วงนั้น
+    if ($customRangePeriodKey !== '') {
+        foreach ($vehiclesMap as $pKey => $v) {
+            $rangeOvKey = DistanceOverrideStore::makeCompositeKey($pKey, $customRangePeriodKey);
+            $rangeOv = $distanceOverrides[$rangeOvKey] ?? null;
+            if ($rangeOv !== null && (float)$rangeOv['distance_km'] > 0.0) {
+                $newKm = (float)$rangeOv['distance_km'];
+                $newLiters = (float)$v['total_liters'];
+                $newCost = (float)$v['total_amount'];
+
+                $fleetValidKm += ($newKm - $v['valid_km']);
+                $fleetValidLiters += ($newLiters - $v['valid_km_liters']);
+                $fleetValidCost += ($newCost - $v['valid_km_cost']);
+
+                $vehiclesMap[$pKey]['valid_km'] = $newKm;
+                $vehiclesMap[$pKey]['valid_km_liters'] = $newLiters;
+                $vehiclesMap[$pKey]['valid_km_cost'] = $newCost;
+                $vehiclesMap[$pKey]['has_manual_distance'] = true;
+                $vehiclesMap[$pKey]['is_range_manual_distance'] = true;
+                $fleetHasManualDistance = true;
+            }
+        }
+    }
+
+    $formatKmVal = static function (float $km) {
+        $r = round($km, 2);
+        return abs($r - round($r)) < 0.005 ? (int)round($r) : $r;
+    };
 
     // รวมจำนวนแผนงานของรถแต่ละสาขาและคำนวณ metrics รายคัน
     $overLimitVehicles = 0;
@@ -1715,9 +1821,19 @@ try {
             $noPlanVehicles++;
         }
 
+        $hasManualDist = !empty($v['has_manual_distance']);
         $kmPerLiter = null;
         $bahtPerKm = null;
-        if ($v['valid_km'] >= 50 && $v['valid_km_liters'] > 0) {
+        if ($hasManualDist) {
+            if ($v['valid_km'] > 0) {
+                if ($v['valid_km_liters'] > 0) {
+                    $kmPerLiter = round($v['valid_km'] / $v['valid_km_liters'], 2);
+                }
+                if ($v['valid_km_cost'] > 0) {
+                    $bahtPerKm = round($v['valid_km_cost'] / $v['valid_km'], 2);
+                }
+            }
+        } elseif ($v['valid_km'] >= 50 && $v['valid_km_liters'] > 0) {
             $rawKml = $v['valid_km'] / $v['valid_km_liters'];
             if ($rawKml >= 2.0 && $rawKml <= 35.0) {
                 $kmPerLiter = round($rawKml, 2);
@@ -1765,7 +1881,13 @@ try {
             'baht_per_km' => $bahtPerKm,
             'kml_grade' => gradeKmPerLiter($kmPerLiter),
             'bpk_grade' => gradeBahtPerKm($bahtPerKm),
-            'valid_km' => (int)round($v['valid_km']),
+            'valid_km' => $formatKmVal((float)$v['valid_km']),
+            'auto_km' => $formatKmVal((float)($v['auto_km'] ?? 0)),
+            'auto_km_liters' => round((float)($v['auto_km_liters'] ?? 0), 3),
+            'auto_km_cost' => round((float)($v['auto_km_cost'] ?? 0), 2),
+            'is_manual_distance' => $hasManualDist,
+            'is_range_manual_distance' => !empty($v['is_range_manual_distance']),
+            'manual_months' => array_values(array_unique($v['manual_months'] ?? [])),
             'valid_km_liters' => round($v['valid_km_liters'], 3),
             'valid_km_cost' => round($v['valid_km_cost'], 2),
             'last_odometer' => $v['last_odometer'],
@@ -1786,9 +1908,19 @@ try {
         if (isset($excludedSummaryPlates[$vm['plate_key']])) {
             continue;
         }
+        $vmIsManual = !empty($vm['is_manual_distance']);
         $kml = null;
         $bpk = null;
-        if ($vm['valid_km'] >= 50 && $vm['valid_km_liters'] > 0) {
+        if ($vmIsManual) {
+            if ($vm['valid_km'] > 0) {
+                if ($vm['valid_km_liters'] > 0) {
+                    $kml = round($vm['valid_km'] / $vm['valid_km_liters'], 2);
+                }
+                if ($vm['valid_km_cost'] > 0) {
+                    $bpk = round($vm['valid_km_cost'] / $vm['valid_km'], 2);
+                }
+            }
+        } elseif ($vm['valid_km'] >= 50 && $vm['valid_km_liters'] > 0) {
             $rawKml = $vm['valid_km'] / $vm['valid_km_liters'];
             if ($rawKml >= 2.0 && $rawKml <= 35.0) {
                 $kml = round($rawKml, 2);
@@ -1812,7 +1944,11 @@ try {
             'amount' => round($vm['amount'], 2),
             'liters' => round($vm['liters'], 2),
             'txns' => $vm['txns'],
-            'distance_km' => (int)round($vm['valid_km']),
+            'distance_km' => $formatKmVal((float)$vm['valid_km']),
+            'auto_km' => $formatKmVal((float)($vm['auto_km'] ?? 0)),
+            'auto_km_liters' => round((float)($vm['auto_km_liters'] ?? 0), 3),
+            'auto_km_cost' => round((float)($vm['auto_km_cost'] ?? 0), 2),
+            'is_manual_distance' => $vmIsManual,
             'km_per_plan' => $kmPerPlan,
             'valid_km_liters' => round($vm['valid_km_liters'], 3),
             'valid_km_cost' => round($vm['valid_km_cost'], 2),
@@ -1835,7 +1971,10 @@ try {
     foreach ($personsMap as $p) {
         $pKml = null;
         $pBpk = null;
-        if ($p['valid_km'] >= 50.0 && $p['valid_km_liters'] > 0.0) {
+        if (!empty($p['has_manual_distance']) && $p['valid_km'] > 0.0 && $p['valid_km_liters'] > 0.0) {
+            $pKml = round($p['valid_km'] / $p['valid_km_liters'], 2);
+            $pBpk = round($p['valid_km_cost'] / $p['valid_km'], 2);
+        } elseif ($p['valid_km'] >= 50.0 && $p['valid_km_liters'] > 0.0) {
             $rawKml = $p['valid_km'] / $p['valid_km_liters'];
             if ($rawKml >= 2.0 && $rawKml <= 35.0) {
                 $pKml = round($rawKml, 2);
@@ -1943,7 +2082,10 @@ try {
     foreach ($personMonthlyMap as $pm) {
         $pmKml = null;
         $pmBpk = null;
-        if ($pm['valid_km'] >= 50.0 && $pm['valid_km_liters'] > 0.0) {
+        if (!empty($pm['has_manual_distance']) && $pm['valid_km'] > 0.0 && $pm['valid_km_liters'] > 0.0) {
+            $pmKml = round($pm['valid_km'] / $pm['valid_km_liters'], 2);
+            $pmBpk = round($pm['valid_km_cost'] / $pm['valid_km'], 2);
+        } elseif ($pm['valid_km'] >= 50.0 && $pm['valid_km_liters'] > 0.0) {
             $rawKml = $pm['valid_km'] / $pm['valid_km_liters'];
             if ($rawKml >= 2.0 && $rawKml <= 35.0) {
                 $pmKml = round($rawKml, 2);
@@ -1987,7 +2129,10 @@ try {
     foreach ($personVehicleMap as $pv) {
         $pvKml = null;
         $pvBpk = null;
-        if ($pv['valid_km'] >= 50.0 && $pv['valid_km_liters'] > 0.0) {
+        if (!empty($pv['has_manual_distance']) && $pv['valid_km'] > 0.0 && $pv['valid_km_liters'] > 0.0) {
+            $pvKml = round($pv['valid_km'] / $pv['valid_km_liters'], 2);
+            $pvBpk = round($pv['valid_km_cost'] / $pv['valid_km'], 2);
+        } elseif ($pv['valid_km'] >= 50.0 && $pv['valid_km_liters'] > 0.0) {
             $rawKml = $pv['valid_km'] / $pv['valid_km_liters'];
             if ($rawKml >= 2.0 && $rawKml <= 35.0) {
                 $pvKml = round($rawKml, 2);
@@ -2122,7 +2267,10 @@ try {
 
     $fleetKmPerLiter = null;
     $fleetBahtPerKm = null;
-    if ($fleetValidKm >= 100 && $fleetValidLiters > 0) {
+    if ($fleetHasManualDistance && $fleetValidKm > 0 && $fleetValidLiters > 0) {
+        $fleetKmPerLiter = round($fleetValidKm / $fleetValidLiters, 2);
+        $fleetBahtPerKm = round($fleetValidCost / $fleetValidKm, 2);
+    } elseif ($fleetValidKm >= 100 && $fleetValidLiters > 0) {
         $rawFleetKml = $fleetValidKm / $fleetValidLiters;
         if ($rawFleetKml >= 2.0 && $rawFleetKml <= 35.0) {
             $fleetKmPerLiter = round($rawFleetKml, 2);
@@ -2359,13 +2507,30 @@ try {
     }
 
     // ผูกผลลัพธ์ระยะทางและอัตราสิ้นเปลืองรายเดือนเข้ากับ $cmpVehMap และ $cmpMonthsData
+    $cmpMonthHasManual = [];
     foreach ($cmpVehMap as $pk => $v) {
         foreach ($cmpMonthKeys as $mk) {
+            $ovKey = DistanceOverrideStore::makeCompositeKey($pk, $mk);
+            $manualOv = $distanceOverrides[$ovKey] ?? null;
             $eff = $cmpEffByPlate[$pk][$mk] ?? null;
-            if ($eff !== null && $eff['valid_km'] > 0) {
+
+            if ($manualOv !== null && (float)$manualOv['distance_km'] > 0.0 && ($v['months'][$mk]['amount'] > 0 || $v['months'][$mk]['liters'] > 0)) {
+                $mKm = (float)$manualOv['distance_km'];
+                $mLit = (float)$v['months'][$mk]['liters'];
+                $mCost = (float)$v['months'][$mk]['amount'];
+                $cmpVehMap[$pk]['months'][$mk]['valid_km'] = $mKm;
+                $cmpVehMap[$pk]['months'][$mk]['valid_liters'] = $mLit;
+                $cmpVehMap[$pk]['months'][$mk]['valid_cost'] = $mCost;
+                $cmpVehMap[$pk]['months'][$mk]['is_manual_distance'] = true;
+                $cmpMonthsData[$mk]['valid_km'] += $mKm;
+                $cmpMonthsData[$mk]['valid_liters'] += $mLit;
+                $cmpMonthsData[$mk]['valid_cost'] += $mCost;
+                $cmpMonthHasManual[$mk] = true;
+            } elseif ($eff !== null && $eff['valid_km'] > 0) {
                 $cmpVehMap[$pk]['months'][$mk]['valid_km'] = $eff['valid_km'];
                 $cmpVehMap[$pk]['months'][$mk]['valid_liters'] = $eff['valid_km_liters'];
                 $cmpVehMap[$pk]['months'][$mk]['valid_cost'] = $eff['valid_km_cost'];
+                $cmpVehMap[$pk]['months'][$mk]['is_manual_distance'] = false;
                 $cmpMonthsData[$mk]['valid_km'] += $eff['valid_km'];
                 $cmpMonthsData[$mk]['valid_liters'] += $eff['valid_km_liters'];
                 $cmpMonthsData[$mk]['valid_cost'] += $eff['valid_km_cost'];
@@ -2380,7 +2545,10 @@ try {
         $md = $cmpMonthsData[$mk];
         $kml = null;
         $bpk = null;
-        if ($md['valid_km'] >= 100 && $md['valid_liters'] > 0) {
+        if (!empty($cmpMonthHasManual[$mk]) && $md['valid_km'] > 0 && $md['valid_liters'] > 0) {
+            $kml = round($md['valid_km'] / $md['valid_liters'], 2);
+            $bpk = round($md['valid_cost'] / $md['valid_km'], 2);
+        } elseif ($md['valid_km'] >= 100 && $md['valid_liters'] > 0) {
             $rawK = $md['valid_km'] / $md['valid_liters'];
             if ($rawK >= 2.0 && $rawK <= 35.0) {
                 $kml = round($rawK, 2);
@@ -2431,9 +2599,19 @@ try {
             $totLit += $m['liters'];
             $totPlans += $m['plans'];
             $totCompletedPlans += $m['completed_plans'];
+            $mIsManual = !empty($m['is_manual_distance']);
             $kml = null;
             $bpk = null;
-            if ($m['valid_km'] >= 50 && $m['valid_liters'] > 0) {
+            if ($mIsManual) {
+                if ($m['valid_km'] > 0) {
+                    if ($m['valid_liters'] > 0) {
+                        $kml = round($m['valid_km'] / $m['valid_liters'], 2);
+                    }
+                    if ($m['valid_cost'] > 0) {
+                        $bpk = round($m['valid_cost'] / $m['valid_km'], 2);
+                    }
+                }
+            } elseif ($m['valid_km'] >= 50 && $m['valid_liters'] > 0) {
                 $rawK = $m['valid_km'] / $m['valid_liters'];
                 if ($rawK >= 2.0 && $rawK <= 35.0) {
                     $kml = round($rawK, 2);
@@ -2448,7 +2626,8 @@ try {
                 'plans' => $m['plans'],
                 'completed_plans' => $m['completed_plans'],
                 'cost_per_plan' => $m['completed_plans'] > 0 ? round($m['amount'] / $m['completed_plans'], 2) : null,
-                'distance_km' => (int)round($m['valid_km']),
+                'distance_km' => $formatKmVal((float)$m['valid_km']),
+                'is_manual_distance' => $mIsManual,
                 'km_per_liter' => $kml,
                 'baht_per_km' => $bpk,
                 'kml_grade' => gradeKmPerLiter($kml),
@@ -2492,6 +2671,9 @@ try {
             'total_days' => $totalDays,
             'months_count' => count($monthlyMap),
             'prev_period_label' => $prevPeriodLabel,
+            'single_month_key' => $singleFullMonthKey,
+            'custom_period_key' => $customRangePeriodKey,
+            'distance_storage' => DistanceOverrideStore::getStorageMode(),
             'updated_at' => date('Y-m-d H:i:s'),
         ],
         'summary' => [

@@ -104,7 +104,7 @@ renderLayoutStart([
   <div class="px-5 pt-5 pb-4 flex items-center justify-between gap-3 flex-wrap">
     <div>
       <h2 class="text-base font-semibold text-slate-900">รายงานสรุปการใช้น้ำมัน & อัตราสิ้นเปลือง</h2>
-      <p class="text-xs text-slate-500 mt-0.5">สลับดูตารางสรุปรายคัน, ตารางรายเดือนแต่ละคัน หรือตาราง Pivot โซนงาน × รถยนต์</p>
+      <p class="text-xs text-slate-500 mt-0.5">สลับดูตารางสรุปรายคัน, ตารางรายเดือนแต่ละคัน หรือตาราง Pivot · คลิกที่ช่อง <span class="font-semibold text-brand-700">ระยะทาง (กม.)</span> เพื่อแก้ไขกรอกเองได้</p>
     </div>
     <div class="flex items-center gap-2">
       <span id="vehCountBadge" class="tag-chip">แสดง 0 รายการ</span>

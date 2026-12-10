@@ -3,9 +3,16 @@
 
   const {
     $, escapeHtml, formatNumber, formatBaht, formatThaiDate, debounce,
-    fetchFuelData, openModal, initShell, limitStatusBadge, flagBadges,
+    clearFuelCache, fetchFuelData, openModal, closeModal, initShell, limitStatusBadge, flagBadges,
     heatClass, gradeKmlClient, gradeBpkClient, compareNullable,
   } = window.FuelApp;
+
+  const LOCAL_DIST_STORAGE_KEY = 'fuel_distance_overrides_v1';
+
+  const EDIT_PENCIL_SVG = '<svg class="dist-edit-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
+  const CHECK_SVG = '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+  const CLOSE_SVG = '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+  const RESET_SVG = '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>';
 
   const state = {
     data: null,
@@ -25,12 +32,774 @@
     bpkGradeFilter: '',
     sortBy: 'total_amount',
     sortDir: 'desc', // 'desc' | 'asc'
+    editingCell: null, // { view: 'summary'|'monthly', plateKey, plate, periodKey, periodLabel, isManual, autoKm, value }
+    isSavingDistance: false,
     charts: {
       limitCompare: null,
       scatter: null,
       trendLine: null,
     },
   };
+
+  let toastTimer = null;
+
+  function showToast(message, type = 'success') {
+    let el = $('fuelToast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'fuelToast';
+      el.className = 'fuel-toast';
+      el.setAttribute('role', 'status');
+      el.setAttribute('aria-live', 'polite');
+      document.body.appendChild(el);
+    }
+    el.textContent = message;
+    el.className = `fuel-toast ${type} show`;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('show');
+    }, 3200);
+  }
+
+  function formatKm(val) {
+    const num = Number(val) || 0;
+    if (num <= 0) return '-';
+    return Math.abs(num - Math.round(num)) < 0.005
+      ? formatNumber(Math.round(num), 0)
+      : formatNumber(num, 2);
+  }
+
+  function roundKm(val) {
+    const r = Math.round(Number(val) * 100) / 100;
+    return Math.abs(r - Math.round(r)) < 0.005 ? Math.round(r) : r;
+  }
+
+  function computeEffMetrics(km, liters, cost, isManual) {
+    let km_per_liter = null;
+    let baht_per_km = null;
+    if (isManual) {
+      if (km > 0) {
+        if (liters > 0) km_per_liter = Number((km / liters).toFixed(2));
+        if (cost > 0) baht_per_km = Number((cost / km).toFixed(2));
+      }
+    } else if (km >= 50 && liters > 0) {
+      const raw = km / liters;
+      if (raw >= 2.0 && raw <= 35.0) {
+        km_per_liter = Number(raw.toFixed(2));
+        baht_per_km = Number((cost / km).toFixed(2));
+      }
+    }
+    return {
+      km_per_liter,
+      baht_per_km,
+      kml_grade: gradeKmlClient(km_per_liter),
+      bpk_grade: gradeBpkClient(baht_per_km),
+    };
+  }
+
+  function readLocalOverrides() {
+    try {
+      const raw = localStorage.getItem(LOCAL_DIST_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function writeLocalOverrides(changes) {
+    try {
+      const map = readLocalOverrides();
+      changes.forEach((ch) => {
+        const key = `${ch.plate_key}|${ch.period_key}`;
+        if (ch.distance_km === null || ch.distance_km === '') {
+          delete map[key];
+        } else {
+          map[key] = {
+            plate_key: ch.plate_key,
+            plate: ch.plate || ch.plate_key,
+            period_key: ch.period_key,
+            distance_km: roundKm(ch.distance_km),
+          };
+        }
+      });
+      localStorage.setItem(LOCAL_DIST_STORAGE_KEY, JSON.stringify(map));
+    } catch (_) {
+      // ignore storage quota errors
+    }
+  }
+
+  function resolveSummaryEditContext(v) {
+    const meta = state.data?.meta || {};
+    const vMonths = (state.data?.vehicle_monthly || [])
+      .filter((r) => r.plate_key === v.plate_key)
+      .slice()
+      .sort((a, b) => a.month.localeCompare(b.month));
+
+    if (meta.single_month_key) {
+      return {
+        mode: 'inline',
+        periodKey: meta.single_month_key,
+        periodLabel: formatMonthShort(meta.single_month_key),
+        months: vMonths,
+      };
+    }
+    if (meta.range === 'custom' && meta.custom_period_key) {
+      return {
+        mode: 'inline',
+        periodKey: meta.custom_period_key,
+        periodLabel: `${formatThaiDate(meta.start_date)} – ${formatThaiDate(meta.end_date)}`,
+        months: vMonths,
+      };
+    }
+    if (vMonths.length === 1) {
+      return {
+        mode: 'inline',
+        periodKey: vMonths[0].month,
+        periodLabel: formatMonthShort(vMonths[0].month),
+        months: vMonths,
+      };
+    }
+    if (vMonths.length > 1) {
+      return {
+        mode: 'modal_monthly',
+        months: vMonths,
+      };
+    }
+    if (meta.custom_period_key) {
+      return {
+        mode: 'inline',
+        periodKey: meta.custom_period_key,
+        periodLabel: `${formatThaiDate(meta.start_date)} – ${formatThaiDate(meta.end_date)}`,
+        months: vMonths,
+      };
+    }
+    return null;
+  }
+
+  function applyOverrideChangesToLocalData(changes, targetData = state.data) {
+    if (!targetData || !Array.isArray(changes) || changes.length === 0) return;
+
+    const vehicles = targetData.vehicles || [];
+    const vehMonthly = targetData.vehicle_monthly || [];
+    const vehByKey = new Map(vehicles.map((v) => [v.plate_key, v]));
+    const touchedPlates = new Set();
+    const touchedMonths = new Set();
+
+    changes.forEach((ch) => {
+      const pk = ch.plate_key;
+      const periodKey = ch.period_key;
+      const isReset = ch.distance_km === null || ch.distance_km === '' || ch.distance_km === undefined;
+      const newKm = isReset ? null : roundKm(ch.distance_km);
+
+      touchedPlates.add(pk);
+
+      if (periodKey.startsWith('range:')) {
+        const v = vehByKey.get(pk);
+        if (!v) return;
+        if (isReset) {
+          v.is_range_manual_distance = false;
+        } else {
+          v.valid_km = newKm;
+          v.valid_km_liters = v.total_liters || 0;
+          v.valid_km_cost = v.total_amount || 0;
+          v.is_manual_distance = true;
+          v.is_range_manual_distance = true;
+          v.km_per_plan = v.completed_plans > 0 ? Number((newKm / v.completed_plans).toFixed(2)) : null;
+          Object.assign(v, computeEffMetrics(v.valid_km, v.valid_km_liters, v.valid_km_cost, true));
+        }
+        return;
+      }
+
+      // รายเดือน (YYYY-MM)
+      touchedMonths.add(periodKey);
+      const vm = vehMonthly.find((r) => r.plate_key === pk && r.month === periodKey);
+      if (vm) {
+        if (isReset) {
+          vm.distance_km = Number(vm.auto_km) || 0;
+          vm.valid_km_liters = Number(vm.auto_km_liters) || 0;
+          vm.valid_km_cost = Number(vm.auto_km_cost) || 0;
+          vm.is_manual_distance = false;
+          vm.distance_mode = vm.distance_km > 0 ? 'auto' : 'none';
+        } else {
+          vm.distance_km = newKm;
+          vm.valid_km_liters = Number(vm.liters) || 0;
+          vm.valid_km_cost = Number(vm.amount) || 0;
+          vm.is_manual_distance = true;
+          vm.distance_mode = 'manual';
+        }
+        vm.km_per_plan = (vm.distance_km > 0 && vm.completed_plans > 0)
+          ? Number((vm.distance_km / vm.completed_plans).toFixed(2))
+          : null;
+        Object.assign(vm, computeEffMetrics(vm.distance_km, vm.valid_km_liters, vm.valid_km_cost, vm.is_manual_distance));
+      }
+
+      // ซิงก์ comparison_3m ถ้าเดือนอยู่ใน 3 เดือนล่าสุด
+      const cmp = targetData.comparison_3m;
+      const vObj = vehByKey.get(pk);
+      if (cmp && vObj && Array.isArray(cmp.by_vehicle)) {
+        const cmpVeh = cmp.by_vehicle.find((cv) => cv.plate === vObj.plate);
+        if (cmpVeh && cmpVeh.months && cmpVeh.months[periodKey]) {
+          const md = cmpVeh.months[periodKey];
+          if (isReset) {
+            const autoKm = vm ? (Number(vm.auto_km) || 0) : 0;
+            const autoLit = vm ? (Number(vm.auto_km_liters) || 0) : 0;
+            const autoCost = vm ? (Number(vm.auto_km_cost) || 0) : 0;
+            md.distance_km = autoKm;
+            md.is_manual_distance = false;
+            Object.assign(md, computeEffMetrics(autoKm, autoLit, autoCost, false));
+          } else {
+            md.distance_km = newKm;
+            md.is_manual_distance = true;
+            Object.assign(md, computeEffMetrics(newKm, Number(md.liters) || 0, Number(md.amount) || 0, true));
+          }
+        }
+      }
+    });
+
+    // รวมค่าจากรายเดือนกลับเข้า vehicles (สำหรับรถที่ไม่ได้ใช้ range override)
+    touchedPlates.forEach((pk) => {
+      const v = vehByKey.get(pk);
+      if (!v || v.is_range_manual_distance) return;
+      const vms = vehMonthly.filter((r) => r.plate_key === pk);
+      if (vms.length > 0) {
+        let sumKm = 0;
+        let sumLiters = 0;
+        let sumCost = 0;
+        const manualMonths = [];
+        vms.forEach((r) => {
+          if (r.distance_km > 0) {
+            sumKm += Number(r.distance_km) || 0;
+            sumLiters += Number(r.valid_km_liters) || 0;
+            sumCost += Number(r.valid_km_cost) || 0;
+          }
+          if (r.is_manual_distance) manualMonths.push(r.month);
+        });
+        v.valid_km = roundKm(sumKm);
+        v.valid_km_liters = Number(sumLiters.toFixed(3));
+        v.valid_km_cost = Number(sumCost.toFixed(2));
+        v.is_manual_distance = manualMonths.length > 0;
+        v.manual_months = manualMonths;
+      } else {
+        v.valid_km = Number(v.auto_km) || 0;
+        v.valid_km_liters = Number(v.auto_km_liters) || 0;
+        v.valid_km_cost = Number(v.auto_km_cost) || 0;
+        v.is_manual_distance = false;
+        v.manual_months = [];
+      }
+      v.km_per_plan = (v.valid_km > 0 && v.completed_plans > 0)
+        ? Number((v.valid_km / v.completed_plans).toFixed(2))
+        : null;
+      Object.assign(v, computeEffMetrics(v.valid_km, v.valid_km_liters, v.valid_km_cost, v.is_manual_distance));
+    });
+
+    // คำนวณรวมระดับฟลีทของ comparison_3m เดือนที่ถูกแก้ไข
+    if (touchedMonths.size > 0 && targetData.comparison_3m?.months) {
+      const cmp = targetData.comparison_3m;
+      touchedMonths.forEach((mk) => {
+        const mSummary = cmp.months.find((m) => m.month === mk);
+        if (!mSummary) return;
+        let mKm = 0;
+        let mLit = 0;
+        let mCost = 0;
+        let hasManual = false;
+        (cmp.by_vehicle || []).forEach((cv) => {
+          const md = cv.months?.[mk];
+          if (!md || !(md.distance_km > 0)) return;
+          mKm += Number(md.distance_km) || 0;
+          if (md.is_manual_distance) hasManual = true;
+          if (md.km_per_liter > 0) {
+            mLit += md.distance_km / md.km_per_liter;
+          } else if (md.is_manual_distance && md.liters > 0) {
+            mLit += Number(md.liters) || 0;
+          }
+          if (md.baht_per_km > 0) {
+            mCost += md.distance_km * md.baht_per_km;
+          } else if (md.is_manual_distance && md.amount > 0) {
+            mCost += Number(md.amount) || 0;
+          }
+        });
+        mSummary.distance_km = roundKm(mKm);
+        const mEff = computeEffMetrics(mKm, mLit, mCost, hasManual);
+        mSummary.km_per_liter = mEff.km_per_liter;
+        mSummary.baht_per_km = mEff.baht_per_km;
+        mSummary.kml_grade = mEff.kml_grade;
+        mSummary.bpk_grade = mEff.bpk_grade;
+      });
+    }
+
+    // คำนวณ KPI ฟลีทใหม่ใน summary
+    let fleetKm = 0;
+    let fleetLiters = 0;
+    let fleetCost = 0;
+    let fleetHasManual = false;
+    vehicles.forEach((v) => {
+      if (v.is_manual_distance) fleetHasManual = true;
+      if (v.valid_km > 0 && (v.km_per_liter !== null || v.is_manual_distance)) {
+        fleetKm += Number(v.valid_km) || 0;
+        fleetLiters += Number(v.valid_km_liters) || 0;
+        fleetCost += Number(v.valid_km_cost) || 0;
+      }
+    });
+    if (targetData.summary) {
+      targetData.summary.fleet_valid_km = roundKm(fleetKm);
+      targetData.summary.km_per_plan = (fleetKm > 0 && targetData.summary.completed_plans > 0)
+        ? Number((fleetKm / targetData.summary.completed_plans).toFixed(2))
+        : null;
+      const fEff = computeEffMetrics(fleetKm, fleetLiters, fleetCost, fleetHasManual);
+      targetData.summary.fleet_km_per_liter = fEff.km_per_liter;
+      targetData.summary.fleet_baht_per_km = fEff.baht_per_km;
+      targetData.summary.fleet_kml_grade = fEff.kml_grade;
+      targetData.summary.fleet_bpk_grade = fEff.bpk_grade;
+    }
+  }
+
+  async function saveDistanceChanges(changes, successMsg) {
+    if (state.isSavingDistance) return false;
+    state.isSavingDistance = true;
+    try {
+      const res = await fetch('api/distance_override.php', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'batch',
+          items: changes,
+        }),
+      });
+      const rawText = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(rawText);
+      } catch (_) {
+        throw new Error(`HTTP ${res.status}: ${rawText.replace(/<[^>]+>/g, ' ').trim().slice(0, 180)}`);
+      }
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || `HTTP ${res.status}`);
+      }
+
+      if (json.storage === 'ephemeral') {
+        writeLocalOverrides(changes);
+      }
+      applyOverrideChangesToLocalData(changes);
+      clearFuelCache();
+      state.editingCell = null;
+
+      renderKpis(state.data);
+      renderVehicleTrendLineChart(state.data);
+      renderActiveView();
+      if (successMsg) showToast(successMsg, 'success');
+      return true;
+    } catch (err) {
+      showToast(`บันทึกระยะทางไม่สำเร็จ: ${err.message}`, 'error');
+      return false;
+    } finally {
+      state.isSavingDistance = false;
+    }
+  }
+
+  function renderDistanceCellHtml(opts) {
+    const {
+      view, plateKey, plate, periodKey, periodLabel,
+      km, autoKm, isManual, kmPerPlan,
+    } = opts;
+
+    const isEditing = Boolean(
+      state.editingCell &&
+      state.editingCell.view === view &&
+      state.editingCell.plateKey === plateKey &&
+      state.editingCell.periodKey === periodKey
+    );
+
+    if (isEditing) {
+      const initVal = state.editingCell.draftValue !== undefined
+        ? state.editingCell.draftValue
+        : (km > 0 ? String(km) : '');
+      return `
+        <td class="text-right tabular-nums dist-edit-cell">
+          <div class="dist-inline-editor">
+            <input
+              type="text"
+              inputmode="decimal"
+              class="dist-inline-input"
+              value="${escapeHtml(initVal)}"
+              placeholder="กม."
+              aria-label="กรอกระยะทาง (กม.) ของ ${escapeHtml(plate)}"
+            >
+            <button type="button" class="dist-inline-btn save" data-dist-action="save" title="บันทึก (Enter)">${CHECK_SVG}</button>
+            ${isManual ? `<button type="button" class="dist-inline-btn reset" data-dist-action="reset" title="คืนค่าอัตโนมัติจากเลขไมล์${autoKm > 0 ? ` (${formatKm(autoKm)} กม.)` : ''}">${RESET_SVG}</button>` : ''}
+            <button type="button" class="dist-inline-btn cancel" data-dist-action="cancel" title="ยกเลิก (Esc)">${CLOSE_SVG}</button>
+          </div>
+          <div class="cell-sub text-[11px]">${periodLabel ? `${escapeHtml(periodLabel)} · ` : ''}Enter บันทึก</div>
+        </td>
+      `;
+    }
+
+    const tooltip = isManual
+      ? `แก้ไขระยะทางเอง · คลิกเพื่อแก้ไข (ค่าเดิมจากเลขไมล์: ${autoKm > 0 ? `${formatKm(autoKm)} กม.` : 'ไม่มีข้อมูล'})`
+      : 'คลิกเพื่อแก้ไขกรอกระยะทางเอง';
+
+    return `
+      <td class="text-right tabular-nums dist-edit-cell">
+        <div>
+          <button
+            type="button"
+            class="dist-display-btn ${isManual ? 'is-manual' : ''}"
+            data-dist-edit="${view}"
+            data-plate-key="${escapeHtml(plateKey)}"
+            ${periodKey ? `data-period-key="${escapeHtml(periodKey)}"` : ''}
+            title="${escapeHtml(tooltip)}"
+          >
+            <span>${km > 0 ? formatKm(km) : '<span class="text-slate-400">-</span>'}</span>
+            ${EDIT_PENCIL_SVG}
+          </button>
+        </div>
+        ${(isManual || (kmPerPlan !== null && kmPerPlan !== undefined)) ? `
+          <div class="cell-sub flex items-center justify-end gap-1.5 flex-wrap">
+            ${isManual ? '<span class="dist-manual-tag">แก้ไขเอง</span>' : ''}
+            ${kmPerPlan !== null && kmPerPlan !== undefined ? `<span>${formatNumber(kmPerPlan, 1)} กม./งาน</span>` : ''}
+          </div>
+        ` : ''}
+      </td>
+    `;
+  }
+
+  function focusActiveInlineInput() {
+    const inp = document.querySelector('.dist-inline-input');
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+
+  function startInlineEdit(cellInfo) {
+    state.editingCell = { ...cellInfo };
+    renderActiveView();
+    focusActiveInlineInput();
+  }
+
+  function cancelInlineEdit() {
+    if (!state.editingCell) return;
+    state.editingCell = null;
+    renderActiveView();
+  }
+
+  async function commitInlineEdit() {
+    const ec = state.editingCell;
+    if (!ec || state.isSavingDistance) return;
+    const inp = document.querySelector('.dist-inline-input');
+    if (!inp) return;
+
+    const raw = inp.value.replace(/,/g, '').trim();
+    if (raw === '') {
+      if (ec.isManual) {
+        await resetInlineEdit();
+      } else {
+        cancelInlineEdit();
+      }
+      return;
+    }
+
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 500000) {
+      showToast('กรุณากรอกระยะทางเป็นตัวเลขมากกว่า 0 (ไม่เกิน 500,000 กม.)', 'error');
+      inp.focus();
+      inp.select();
+      return;
+    }
+
+    const kmVal = roundKm(parsed);
+    const inputs = document.querySelectorAll('.dist-inline-editor input, .dist-inline-editor button');
+    inputs.forEach((el) => { el.disabled = true; });
+
+    const ok = await saveDistanceChanges(
+      [{
+        plate_key: ec.plateKey,
+        plate: ec.plate,
+        period_key: ec.periodKey,
+        distance_km: kmVal,
+      }],
+      `บันทึกระยะทาง ${ec.plate} (${ec.periodLabel || ec.periodKey}) เป็น ${formatKm(kmVal)} กม. แล้ว`
+    );
+
+    if (!ok) {
+      inputs.forEach((el) => { el.disabled = false; });
+      inp.focus();
+    }
+  }
+
+  async function resetInlineEdit() {
+    const ec = state.editingCell;
+    if (!ec || state.isSavingDistance) return;
+
+    const inputs = document.querySelectorAll('.dist-inline-editor input, .dist-inline-editor button');
+    inputs.forEach((el) => { el.disabled = true; });
+
+    const ok = await saveDistanceChanges(
+      [{
+        plate_key: ec.plateKey,
+        plate: ec.plate,
+        period_key: ec.periodKey,
+        distance_km: null,
+      }],
+      `คืนค่าระยะทางอัตโนมัติของ ${ec.plate} (${ec.periodLabel || ec.periodKey}) แล้ว`
+    );
+
+    if (!ok) {
+      inputs.forEach((el) => { el.disabled = false; });
+    }
+  }
+
+  function openDistanceEditorModal(v, monthsList, singlePeriodCtx = null) {
+    const isSingleCustom = Boolean(
+      singlePeriodCtx && (
+        String(singlePeriodCtx.periodKey || '').startsWith('range:') || monthsList.length === 0
+      )
+    );
+    const items = isSingleCustom
+      ? [{
+          period_key: singlePeriodCtx.periodKey,
+          label: singlePeriodCtx.periodLabel,
+          liters: v.total_liters || 0,
+          amount: v.total_amount || 0,
+          distance_km: v.valid_km || 0,
+          auto_km: v.auto_km || 0,
+          auto_km_liters: v.auto_km_liters || 0,
+          auto_km_cost: v.auto_km_cost || 0,
+          is_manual_distance: Boolean(v.is_manual_distance),
+        }]
+      : monthsList.map((m) => ({
+          period_key: m.month,
+          label: `${formatMonthShort(m.month)} (${m.month})`,
+          liters: m.liters || 0,
+          amount: m.amount || 0,
+          distance_km: m.distance_km || 0,
+          auto_km: m.auto_km || 0,
+          auto_km_liters: m.auto_km_liters || 0,
+          auto_km_cost: m.auto_km_cost || 0,
+          is_manual_distance: Boolean(m.is_manual_distance),
+        }));
+
+    const sub = [
+      v.car_id && v.car_id !== '-' ? `<span class="tag-chip mono">CAR ID ${escapeHtml(v.car_id)}</span>` : '',
+      `<span class="tag-chip">สาขา ${escapeHtml(v.branch)}</span>`,
+      `<span class="tag-chip">${items.length > 1 ? `แก้ไขรายเดือน (${items.length} เดือน)` : 'กำหนดระยะทางเอง'}</span>`,
+    ].join('');
+
+    const rowsHtml = items.map((it, idx) => `
+      <div class="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3" data-modal-dist-row="${idx}">
+        <div class="min-w-0">
+          <div class="text-sm font-semibold text-slate-900 flex items-center gap-2">
+            <span>${escapeHtml(it.label)}</span>
+            <span class="dist-modal-badge ${it.is_manual_distance ? '' : 'hidden'} dist-manual-tag">แก้ไขเอง</span>
+          </div>
+          <div class="text-xs text-slate-500 mt-0.5 tabular-nums">
+            เติม ${formatBaht(it.amount, 0)} · ${formatNumber(it.liters, 2)} ลิตร · ค่าจากไมล์: <span class="font-medium text-slate-700">${it.auto_km > 0 ? `${formatKm(it.auto_km)} กม.` : 'ไม่มีข้อมูล'}</span>
+          </div>
+          <div class="text-xs text-slate-600 mt-1 tabular-nums dist-modal-preview" data-preview-idx="${idx}">-</div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <div class="relative">
+            <input
+              type="text"
+              inputmode="decimal"
+              class="dist-modal-input w-28 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-right text-sm font-semibold text-slate-900 tabular-nums focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none"
+              data-idx="${idx}"
+              data-period-key="${escapeHtml(it.period_key)}"
+              data-was-manual="${it.is_manual_distance ? '1' : '0'}"
+              data-auto-km="${it.auto_km}"
+              value="${it.distance_km > 0 ? escapeHtml(String(it.distance_km)) : ''}"
+              placeholder="กรอก กม."
+            >
+          </div>
+          <button
+            type="button"
+            class="dist-modal-reset px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-amber-50 hover:border-amber-300 text-xs font-medium text-slate-600 hover:text-amber-700 cursor-pointer whitespace-nowrap"
+            data-reset-idx="${idx}"
+            title="คืนค่าอัตโนมัติจากเลขไมล์"
+          >คืนค่าไมล์</button>
+        </div>
+      </div>
+    `).join('');
+
+    const body = `
+      <form id="distModalForm" class="space-y-4">
+        <p class="text-xs text-slate-500">กรอกระยะทาง (กม.) ที่ต้องการ ระบบจะคำนวณอัตราสิ้นเปลือง [กม./ลิตร], [บาท/กม.] และ [กม./งาน] ให้อัตโนมัติ หากเว้นว่างหรือกด "คืนค่าไมล์" จะกลับไปใช้ค่าที่คำนวณจากเลขกิโลเมตรเดิม</p>
+        <div class="space-y-2.5 max-h-[46vh] overflow-y-auto pr-0.5">${rowsHtml}</div>
+        <div class="rounded-xl bg-brand-50/70 border border-brand-600/20 px-4 py-3 flex items-center justify-between gap-3 flex-wrap text-xs">
+          <div class="font-semibold text-brand-800">รวมทั้งหมดในช่วงที่เลือก</div>
+          <div id="distModalSummary" class="font-bold text-brand-800 tabular-nums">-</div>
+        </div>
+        <div class="flex items-center justify-end gap-2 pt-1">
+          <button type="button" id="distModalCancelBtn" class="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700 cursor-pointer">ยกเลิก</button>
+          <button type="submit" id="distModalSaveBtn" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold shadow-xs cursor-pointer">บันทึกระยะทาง</button>
+        </div>
+      </form>
+    `;
+
+    openModal(`แก้ไขระยะทาง · ทะเบียน ${v.plate}`, sub, body);
+
+    const form = $('distModalForm');
+    if (!form) return;
+
+    const updatePreviews = () => {
+      let sumKm = 0;
+      let sumLit = 0;
+      let sumCost = 0;
+      let anyManual = false;
+
+      items.forEach((it, idx) => {
+        const inp = form.querySelector(`.dist-modal-input[data-idx="${idx}"]`);
+        const prevEl = form.querySelector(`.dist-modal-preview[data-preview-idx="${idx}"]`);
+        const badgeEl = form.querySelector(`[data-modal-dist-row="${idx}"] .dist-modal-badge`);
+        const raw = (inp?.value || '').replace(/,/g, '').trim();
+        const dirty = inp?.dataset.manualDirty || '';
+        const isManualState = dirty === 'reset'
+          ? false
+          : dirty === '1'
+            ? raw !== ''
+            : Boolean(it.is_manual_distance);
+
+        if (badgeEl) badgeEl.classList.toggle('hidden', !isManualState);
+
+        let km = 0;
+        let lit = 0;
+        let cost = 0;
+        if (isManualState) {
+          const parsed = Number(raw);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            km = roundKm(parsed);
+            lit = it.liters;
+            cost = it.amount;
+            anyManual = true;
+          }
+        } else {
+          km = it.auto_km;
+          lit = it.auto_km_liters;
+          cost = it.auto_km_cost;
+        }
+
+        const eff = computeEffMetrics(km, lit, cost, isManualState);
+        if (prevEl) {
+          if (km > 0 && eff.km_per_liter !== null) {
+            prevEl.innerHTML = `ผลลัพธ์: <span class="font-semibold text-brand-700">${formatNumber(eff.km_per_liter, 2)} กม./ลิตร</span> · <span class="font-semibold text-slate-800">${formatNumber(eff.baht_per_km, 2)} ฿/กม.</span>`;
+          } else if (km > 0) {
+            prevEl.textContent = `ระยะทาง ${formatKm(km)} กม.`;
+          } else {
+            prevEl.textContent = 'ยังไม่มีข้อมูลระยะทาง';
+          }
+        }
+
+        if (km > 0) {
+          sumKm += km;
+          sumLit += lit;
+          sumCost += cost;
+        }
+      });
+
+      const sumEl = $('distModalSummary');
+      if (sumEl) {
+        const sumEff = computeEffMetrics(sumKm, sumLit, sumCost, anyManual);
+        sumEl.textContent = sumKm > 0
+          ? `${formatKm(sumKm)} กม.${sumEff.km_per_liter !== null ? ` · ${formatNumber(sumEff.km_per_liter, 2)} กม./ลิตร · ${formatNumber(sumEff.baht_per_km, 2)} ฿/กม.` : ''}`
+          : '-';
+      }
+    };
+
+    form.querySelectorAll('.dist-modal-input').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        inp.dataset.manualDirty = '1';
+        updatePreviews();
+      });
+    });
+
+    form.querySelectorAll('.dist-modal-reset').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.resetIdx);
+        const inp = form.querySelector(`.dist-modal-input[data-idx="${idx}"]`);
+        if (!inp) return;
+        const autoKm = Number(inp.dataset.autoKm) || 0;
+        inp.value = autoKm > 0 ? String(autoKm) : '';
+        inp.dataset.manualDirty = 'reset';
+        updatePreviews();
+      });
+    });
+
+    $('distModalCancelBtn')?.addEventListener('click', closeModal);
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const changes = [];
+      for (let idx = 0; idx < items.length; idx++) {
+        const it = items[idx];
+        const inp = form.querySelector(`.dist-modal-input[data-idx="${idx}"]`);
+        if (!inp) continue;
+        const raw = inp.value.replace(/,/g, '').trim();
+        const dirty = inp.dataset.manualDirty || '';
+
+        if (dirty === 'reset' || (raw === '' && it.is_manual_distance)) {
+          changes.push({
+            plate_key: v.plate_key,
+            plate: v.plate,
+            period_key: it.period_key,
+            distance_km: null,
+          });
+          continue;
+        }
+        if (dirty !== '1') continue;
+
+        if (raw === '') {
+          changes.push({
+            plate_key: v.plate_key,
+            plate: v.plate,
+            period_key: it.period_key,
+            distance_km: null,
+          });
+          continue;
+        }
+
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 500000) {
+          showToast(`กรุณากรอกระยะทางเดือน ${it.label} ให้ถูกต้อง (มากกว่า 0 และไม่เกิน 500,000 กม.)`, 'error');
+          inp.focus();
+          inp.select();
+          return;
+        }
+        changes.push({
+          plate_key: v.plate_key,
+          plate: v.plate,
+          period_key: it.period_key,
+          distance_km: roundKm(parsed),
+        });
+      }
+
+      if (changes.length === 0) {
+        closeModal();
+        return;
+      }
+
+      const saveBtn = $('distModalSaveBtn');
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'กำลังบันทึก...';
+      }
+
+      const ok = await saveDistanceChanges(changes, `บันทึกระยะทางทะเบียน ${v.plate} เรียบร้อยแล้ว`);
+      if (ok) {
+        closeModal();
+      } else if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'บันทึกระยะทาง';
+      }
+    });
+
+    updatePreviews();
+    const firstInput = form.querySelector('.dist-modal-input');
+    if (firstInput) firstInput.focus();
+  }
 
   function destroyChart(key) {
     if (state.charts[key]) {
@@ -634,8 +1403,12 @@
           <div class="detail-val">${formatNumber(v.plans)} งาน (เสร็จ ${formatNumber(v.completed_plans)}) · ค่าเฉลี่ย/JOB ${v.cost_per_plan !== null ? formatBaht(v.cost_per_plan, 2) : '-'}</div>
         </div>
         <div>
-          <div class="detail-label">ระยะทางและอัตราสิ้นเปลือง</div>
-          <div class="detail-val">${v.valid_km > 0 ? `${formatNumber(v.valid_km)} กม.` : '-'}${v.km_per_plan !== null && v.km_per_plan !== undefined ? ` <span class="text-xs font-normal text-slate-500">(${formatNumber(v.km_per_plan, 2)} กม./งานเสร็จ)</span>` : ''} · ${v.km_per_liter ? `${formatNumber(v.km_per_liter, 2)} กม./ลิตร (${formatNumber(v.baht_per_km, 2)} ฿/กม.)` : 'ข้อมูลเลขไมล์ไม่เพียงพอ'}</div>
+          <div class="detail-label flex items-center justify-between gap-2">
+            <span>ระยะทางและอัตราสิ้นเปลือง ${v.is_manual_distance ? '<span class="dist-manual-tag ml-1">แก้ไขเอง</span>' : ''}</span>
+            <button type="button" id="detailEditDistBtn" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-brand-600/30 bg-brand-50 hover:bg-brand-100 text-brand-700 text-[11px] font-semibold cursor-pointer">แก้ไขระยะทาง</button>
+          </div>
+          <div class="detail-val">${v.valid_km > 0 ? `${formatKm(v.valid_km)} กม.` : '-'}${v.km_per_plan !== null && v.km_per_plan !== undefined ? ` <span class="text-xs font-normal text-slate-500">(${formatNumber(v.km_per_plan, 2)} กม./งานเสร็จ)</span>` : ''} · ${v.km_per_liter ? `${formatNumber(v.km_per_liter, 2)} กม./ลิตร (${formatNumber(v.baht_per_km, 2)} ฿/กม.)` : 'ข้อมูลเลขไมล์ไม่เพียงพอ'}</div>
+          ${v.is_manual_distance ? `<div class="text-xs text-slate-500 mt-0.5">ค่าจากเลขไมล์เดิม: ${v.auto_km > 0 ? `${formatKm(v.auto_km)} กม.` : 'ไม่มีข้อมูล'}</div>` : ''}
         </div>
         <div class="detail-item-full mt-2">
           <div class="detail-label mb-1.5">ประวัติการเติมน้ำมันล่าสุด (ser_fleet_card)</div>
@@ -648,6 +1421,11 @@
       </div>
     `;
     openModal(`ทะเบียนรถ ${v.plate}`, sub, body);
+    $('detailEditDistBtn')?.addEventListener('click', () => {
+      const ctx = resolveSummaryEditContext(v);
+      if (!ctx) return;
+      openDistanceEditorModal(v, ctx.months || [], ctx.mode === 'inline' ? ctx : null);
+    });
   }
 
   function renderSummaryView() {
@@ -703,6 +1481,19 @@
         sumBpkWeightedCost += (v.valid_km_cost > 0 ? v.valid_km_cost : v.valid_km * v.baht_per_km);
       }
 
+      const editCtx = resolveSummaryEditContext(v);
+      const distCellHtml = renderDistanceCellHtml({
+        view: 'summary',
+        plateKey: v.plate_key,
+        plate: v.plate,
+        periodKey: editCtx?.mode === 'inline' ? editCtx.periodKey : '',
+        periodLabel: editCtx?.mode === 'inline' ? editCtx.periodLabel : '',
+        km: v.valid_km,
+        autoKm: v.auto_km || 0,
+        isManual: Boolean(v.is_manual_distance),
+        kmPerPlan: v.km_per_plan,
+      });
+
       return `
         <tr data-idx="${idx}">
           <td class="mono text-slate-600 font-medium">${escapeHtml(v.car_id || '-')}</td>
@@ -720,10 +1511,7 @@
           </td>
           <td class="text-right tabular-nums font-semibold text-slate-900">${formatNumber(v.total_amount, 0)}</td>
           <td class="text-right tabular-nums">${formatNumber(v.total_liters, 2)}</td>
-          <td class="text-right tabular-nums">
-            <div>${v.valid_km > 0 ? formatNumber(v.valid_km) : '<span class="text-slate-400">-</span>'}</div>
-            ${v.km_per_plan !== null && v.km_per_plan !== undefined ? `<div class="cell-sub">${formatNumber(v.km_per_plan, 1)} กม./งาน</div>` : ''}
-          </td>
+          ${distCellHtml}
           <td class="text-right tabular-nums">${formatNumber(v.avg_price, 2)}</td>
           <td class="text-right tabular-nums font-bold text-rose-600">${v.cost_per_plan !== null ? formatNumber(v.cost_per_plan, 2) : '<span class="text-slate-400 font-normal">-</span>'}</td>
           <td class="${heatClass(v.kml_grade)}">${v.km_per_liter !== null ? formatNumber(v.km_per_liter, 2) : '-'}</td>
@@ -747,7 +1535,7 @@
         <td class="text-right">${formatNumber(sumAmount, 0)}</td>
         <td class="text-right">${formatNumber(sumLiters, 2)}</td>
         <td class="text-right">
-          <div>${sumKm > 0 ? formatNumber(sumKm) : '-'}</div>
+          <div>${sumKm > 0 ? formatKm(sumKm) : '-'}</div>
           ${sumKm > 0 && sumCompletedPlans > 0 ? `<div class="text-[11px] font-normal text-slate-500">${formatNumber(sumKm / sumCompletedPlans, 1)} กม./งาน</div>` : ''}
         </td>
         <td class="text-right">${formatNumber(totalAvgPrice, 2)}</td>
@@ -817,6 +1605,18 @@
         wLiters += (r.valid_km_liters > 0 ? r.valid_km_liters : r.distance_km / r.km_per_liter);
         wCost += (r.valid_km_cost > 0 ? r.valid_km_cost : r.distance_km * r.baht_per_km);
       }
+      const monthlyDistCellHtml = renderDistanceCellHtml({
+        view: 'monthly',
+        plateKey: r.plate_key,
+        plate: r.plate,
+        periodKey: r.month,
+        periodLabel: formatMonthShort(r.month),
+        km: r.distance_km,
+        autoKm: r.auto_km || 0,
+        isManual: Boolean(r.is_manual_distance),
+        kmPerPlan: r.km_per_plan,
+      });
+
       return `
         <tr>
           <td class="mono text-slate-600 font-medium">${escapeHtml(r.car_id || '-')}</td>
@@ -832,10 +1632,7 @@
           </td>
           <td class="text-right tabular-nums font-semibold text-slate-900">${formatNumber(r.amount, 0)}</td>
           <td class="text-right tabular-nums">${formatNumber(r.liters, 2)}</td>
-          <td class="text-right tabular-nums">
-            <div>${r.distance_km > 0 ? formatNumber(r.distance_km) : '-'}</div>
-            ${r.km_per_plan !== null && r.km_per_plan !== undefined ? `<div class="cell-sub">${formatNumber(r.km_per_plan, 1)} กม./งาน</div>` : ''}
-          </td>
+          ${monthlyDistCellHtml}
           <td class="text-right tabular-nums">${formatNumber(r.avg_price, 2)}</td>
           <td class="text-right tabular-nums font-bold text-rose-600">${r.cost_per_plan !== null ? formatNumber(r.cost_per_plan, 2) : '-'}</td>
           <td class="${heatClass(r.kml_grade)}">${r.km_per_liter !== null ? formatNumber(r.km_per_liter, 2) : '-'}</td>
@@ -859,7 +1656,7 @@
         <td class="text-right">${formatNumber(sumAmount, 0)}</td>
         <td class="text-right">${formatNumber(sumLiters, 2)}</td>
         <td class="text-right">
-          <div>${sumKm > 0 ? formatNumber(sumKm) : '-'}</div>
+          <div>${sumKm > 0 ? formatKm(sumKm) : '-'}</div>
           ${sumKm > 0 && sumCompletedPlans > 0 ? `<div class="text-[11px] font-normal text-slate-500">${formatNumber(sumKm / sumCompletedPlans, 1)} กม./งาน</div>` : ''}
         </td>
         <td class="text-right">${formatNumber(totalAvgPrice, 2)}</td>
@@ -1103,7 +1900,18 @@
         v._searchText = `${v.car_id} ${v.plate} ${v.driver} ${v.branch} ${v.card_no}`.toLowerCase();
       }
     });
+    state.editingCell = null;
     state.data = data;
+
+    // กรณีรันบนเซิร์ฟเวอร์แบบ read-only (เช่น Vercel ที่ยังไม่ได้สร้างตาราง DB) ให้นำค่าที่เก็บใน localStorage มาประยุกต์ใช้ด้วย
+    if (data.meta?.distance_storage === 'ephemeral') {
+      const localMap = readLocalOverrides();
+      const localList = Object.values(localMap);
+      if (localList.length > 0) {
+        applyOverrideChangesToLocalData(localList, data);
+      }
+    }
+
     renderKpis(data);
     populateDropdowns(data);
     renderLimitCompareChart(data);
@@ -1112,13 +1920,97 @@
     renderActiveView();
   }
 
+  function handleDistanceTableClick(e, view) {
+    const actionBtn = e.target.closest('[data-dist-action]');
+    if (actionBtn) {
+      e.stopPropagation();
+      const act = actionBtn.dataset.distAction;
+      if (act === 'save') commitInlineEdit();
+      else if (act === 'reset') resetInlineEdit();
+      else if (act === 'cancel') cancelInlineEdit();
+      return true;
+    }
+
+    if (e.target.closest('.dist-inline-editor')) {
+      e.stopPropagation();
+      return true;
+    }
+
+    const editBtn = e.target.closest('[data-dist-edit]');
+    if (editBtn) {
+      e.stopPropagation();
+      const pk = editBtn.dataset.plateKey;
+      if (view === 'summary') {
+        const v = (state.data?.vehicles || []).find((item) => item.plate_key === pk);
+        if (!v) return true;
+        const ctx = resolveSummaryEditContext(v);
+        if (!ctx) return true;
+        if (ctx.mode === 'modal_monthly') {
+          state.editingCell = null;
+          renderActiveView();
+          openDistanceEditorModal(v, ctx.months);
+        } else {
+          startInlineEdit({
+            view: 'summary',
+            plateKey: v.plate_key,
+            plate: v.plate,
+            periodKey: ctx.periodKey,
+            periodLabel: ctx.periodLabel,
+            isManual: Boolean(v.is_manual_distance),
+            autoKm: v.auto_km || 0,
+          });
+        }
+      } else if (view === 'monthly') {
+        const periodKey = editBtn.dataset.periodKey;
+        const r = (state.data?.vehicle_monthly || []).find((item) => item.plate_key === pk && item.month === periodKey);
+        if (!r) return true;
+        startInlineEdit({
+          view: 'monthly',
+          plateKey: r.plate_key,
+          plate: r.plate,
+          periodKey: r.month,
+          periodLabel: formatMonthShort(r.month),
+          isManual: Boolean(r.is_manual_distance),
+          autoKm: r.auto_km || 0,
+        });
+      }
+      return true;
+    }
+
+    if (e.target.closest('.dist-edit-cell')) {
+      e.stopPropagation();
+      return true;
+    }
+    return false;
+  }
+
+  function handleDistanceTableKeydown(e) {
+    if (!e.target.classList?.contains('dist-inline-input')) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      commitInlineEdit();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelInlineEdit();
+    }
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
     $('vehiclesTableBody')?.addEventListener('click', (e) => {
+      if (handleDistanceTableClick(e, 'summary')) return;
       const tr = e.target.closest('tr[data-idx]');
       if (!tr) return;
       const v = state.filteredVehicles[Number(tr.dataset.idx)];
       if (v) openVehicleDetail(v);
     });
+    $('vehiclesTableBody')?.addEventListener('keydown', handleDistanceTableKeydown);
+
+    $('monthlyTableBody')?.addEventListener('click', (e) => {
+      handleDistanceTableClick(e, 'monthly');
+    });
+    $('monthlyTableBody')?.addEventListener('keydown', handleDistanceTableKeydown);
 
     const params = new URLSearchParams(window.location.search);
     const initFilter = params.get('filter');
@@ -1130,6 +2022,7 @@
     document.querySelectorAll('.veh-view-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.view = btn.dataset.view;
+        state.editingCell = null;
         document.querySelectorAll('.veh-view-tab').forEach((b) => b.classList.toggle('active', b === btn));
         renderActiveView();
       });

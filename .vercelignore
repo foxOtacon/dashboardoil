@@ -8,3 +8,5 @@ README.md
 /persons.php
 /transactions.php
 /import.php
+/audit.php
+/duplicates.php

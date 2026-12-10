@@ -11,6 +11,7 @@ $allowedPages = [
     'persons' => 'persons.php',
     'transactions' => 'transactions.php',
     'import' => 'import.php',
+    'duplicates' => 'duplicates.php',
 ];
 
 $page = (string)($_GET['page'] ?? 'index');

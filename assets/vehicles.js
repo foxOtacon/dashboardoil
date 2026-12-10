@@ -8,6 +8,7 @@
   } = window.FuelApp;
 
   const LOCAL_DIST_STORAGE_KEY = 'fuel_distance_overrides_v1';
+  const LOCAL_AGE_STORAGE_KEY = 'fuel_vehicle_meta_v1';
 
   const EDIT_PENCIL_SVG = '<svg class="dist-edit-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
   const CHECK_SVG = '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
@@ -34,6 +35,8 @@
     sortDir: 'desc', // 'desc' | 'asc'
     editingCell: null, // { view: 'summary'|'monthly', plateKey, plate, periodKey, periodLabel, isManual, autoKm, value }
     isSavingDistance: false,
+    editingAgeCell: null, // { view: 'summary'|'monthly', plateKey, plate, monthKey, currentAge }
+    isSavingAge: false,
     charts: {
       limitCompare: null,
       scatter: null,
@@ -127,6 +130,200 @@
       localStorage.setItem(LOCAL_DIST_STORAGE_KEY, JSON.stringify(map));
     } catch (_) {
       // ignore storage quota errors
+    }
+  }
+
+  function readLocalAges() {
+    try {
+      const raw = localStorage.getItem(LOCAL_AGE_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function writeLocalAge(plateKey, plate, age, ageSort) {
+    try {
+      const map = readLocalAges();
+      if (!age) {
+        delete map[plateKey];
+      } else {
+        map[plateKey] = {
+          plate_key: plateKey,
+          plate: plate || plateKey,
+          vehicle_age: age,
+          vehicle_age_sort: ageSort,
+        };
+      }
+      localStorage.setItem(LOCAL_AGE_STORAGE_KEY, JSON.stringify(map));
+    } catch (_) {
+      // ignore storage quota errors
+    }
+  }
+
+  function applyVehicleAgeToLocalData(plateKey, age, ageSort, targetData = state.data) {
+    if (!targetData) return;
+    (targetData.vehicles || []).forEach((v) => {
+      if (v.plate_key === plateKey) {
+        v.vehicle_age = age || '';
+        v.vehicle_age_sort = ageSort ?? null;
+      }
+    });
+    (targetData.vehicle_monthly || []).forEach((r) => {
+      if (r.plate_key === plateKey) {
+        r.vehicle_age = age || '';
+        r.vehicle_age_sort = ageSort ?? null;
+      }
+    });
+  }
+
+  function renderAgeCellHtml({ view, plateKey, plate, monthKey = '', age = '' }) {
+    const isEditing = Boolean(
+      state.editingAgeCell &&
+      state.editingAgeCell.view === view &&
+      state.editingAgeCell.plateKey === plateKey &&
+      (state.editingAgeCell.monthKey || '') === (monthKey || '')
+    );
+
+    if (isEditing) {
+      return `
+        <td class="whitespace-nowrap dist-edit-cell">
+          <div class="dist-inline-editor">
+            <input
+              type="text"
+              maxlength="40"
+              class="dist-inline-input age-inline-input"
+              value="${escapeHtml(age)}"
+              placeholder="เช่น 5 ปี"
+              aria-label="กรอกอายุรถของ ${escapeHtml(plate)}"
+            >
+            <button type="button" class="dist-inline-btn save" data-age-action="save" title="บันทึก (Enter)">${CHECK_SVG}</button>
+            ${age ? `<button type="button" class="dist-inline-btn reset" data-age-action="clear" title="ล้างอายุรถ">${RESET_SVG}</button>` : ''}
+            <button type="button" class="dist-inline-btn cancel" data-age-action="cancel" title="ยกเลิก (Esc)">${CLOSE_SVG}</button>
+          </div>
+        </td>
+      `;
+    }
+
+    const hasAge = Boolean(age && age !== '-');
+    return `
+      <td class="whitespace-nowrap dist-edit-cell">
+        <button
+          type="button"
+          class="dist-display-btn age-display-btn ${hasAge ? 'is-manual' : ''}"
+          data-age-edit="${view}"
+          data-plate-key="${escapeHtml(plateKey)}"
+          ${monthKey ? `data-month-key="${escapeHtml(monthKey)}"` : ''}
+          title="${hasAge ? `อายุรถ: ${escapeHtml(age)} · คลิกเพื่อแก้ไข` : 'คลิกเพื่อกรอกอายุรถ'}"
+        >
+          <span>${hasAge ? escapeHtml(age) : '<span class="text-slate-400">-</span>'}</span>
+          ${EDIT_PENCIL_SVG}
+        </button>
+      </td>
+    `;
+  }
+
+  function startAgeInlineEdit(cellInfo) {
+    state.editingCell = null;
+    state.editingAgeCell = { ...cellInfo };
+    renderActiveView();
+    const inp = document.querySelector('.age-inline-input');
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+
+  function cancelAgeInlineEdit() {
+    if (!state.editingAgeCell) return;
+    state.editingAgeCell = null;
+    renderActiveView();
+  }
+
+  async function saveVehicleAgeRequest(plateKey, plate, rawAge) {
+    if (state.isSavingAge) return false;
+    state.isSavingAge = true;
+    const trimmed = String(rawAge ?? '').trim();
+    const isClear = trimmed === '' || trimmed === '-';
+
+    try {
+      const res = await fetch('api/vehicle_meta.php', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          action: isClear ? 'delete' : 'set',
+          plate_key: plateKey,
+          plate,
+          vehicle_age: isClear ? '' : trimmed,
+        }),
+      });
+      const rawText = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(rawText);
+      } catch (_) {
+        throw new Error(`HTTP ${res.status}: ${rawText.replace(/<[^>]+>/g, ' ').trim().slice(0, 180)}`);
+      }
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || `HTTP ${res.status}`);
+      }
+
+      const savedAge = json.vehicle_age || '';
+      const savedSort = json.vehicle_age_sort ?? null;
+      if (json.storage === 'ephemeral') {
+        writeLocalAge(plateKey, plate, savedAge, savedSort);
+      }
+      applyVehicleAgeToLocalData(plateKey, savedAge, savedSort);
+      clearFuelCache();
+      state.editingAgeCell = null;
+      renderActiveView();
+      showToast(
+        savedAge ? `บันทึกอายุรถ ${plate} เป็น ${savedAge} แล้ว` : `ล้างข้อมูลอายุรถของ ${plate} แล้ว`,
+        'success'
+      );
+      return true;
+    } catch (err) {
+      showToast(`บันทึกอายุรถไม่สำเร็จ: ${err.message}`, 'error');
+      return false;
+    } finally {
+      state.isSavingAge = false;
+    }
+  }
+
+  async function commitAgeInlineEdit() {
+    const ec = state.editingAgeCell;
+    if (!ec || state.isSavingAge) return;
+    const inp = document.querySelector('.age-inline-input');
+    if (!inp) return;
+
+    const raw = inp.value.trim();
+    if (raw === '' && !ec.currentAge) {
+      cancelAgeInlineEdit();
+      return;
+    }
+
+    const controls = document.querySelectorAll('.dist-inline-editor input, .dist-inline-editor button');
+    controls.forEach((el) => { el.disabled = true; });
+    const ok = await saveVehicleAgeRequest(ec.plateKey, ec.plate, raw);
+    if (!ok) {
+      controls.forEach((el) => { el.disabled = false; });
+      inp.focus();
+    }
+  }
+
+  async function clearAgeInlineEdit() {
+    const ec = state.editingAgeCell;
+    if (!ec || state.isSavingAge) return;
+    const controls = document.querySelectorAll('.dist-inline-editor input, .dist-inline-editor button');
+    controls.forEach((el) => { el.disabled = true; });
+    const ok = await saveVehicleAgeRequest(ec.plateKey, ec.plate, '');
+    if (!ok) {
+      controls.forEach((el) => { el.disabled = false; });
     }
   }
 
@@ -476,6 +673,7 @@
   }
 
   function startInlineEdit(cellInfo) {
+    state.editingAgeCell = null;
     state.editingCell = { ...cellInfo };
     renderActiveView();
     focusActiveInlineInput();
@@ -1351,6 +1549,7 @@
   function openVehicleDetail(v) {
     const sub = [
       v.car_id && v.car_id !== '-' ? `<span class="tag-chip mono">CAR ID ${escapeHtml(v.car_id)}</span>` : '',
+      v.vehicle_age ? `<span class="tag-chip">อายุรถ ${escapeHtml(v.vehicle_age)}</span>` : '',
       `<span class="tag-chip">สาขา ${escapeHtml(v.branch)}</span>`,
       limitStatusBadge(v.limit_status, v.limit_pct),
     ].join('');
@@ -1455,7 +1654,7 @@
     const tfoot = $('vehiclesTableFoot');
 
     if (rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="11" class="empty-state">ไม่พบข้อมูลรถที่ตรงกับเงื่อนไข</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="12" class="empty-state">ไม่พบข้อมูลรถที่ตรงกับเงื่อนไข</td></tr>';
       tfoot.innerHTML = '';
       return;
     }
@@ -1494,13 +1693,20 @@
         kmPerPlan: v.km_per_plan,
       });
 
+      const ageCellHtml = renderAgeCellHtml({
+        view: 'summary',
+        plateKey: v.plate_key,
+        plate: v.plate,
+        age: v.vehicle_age || '',
+      });
+
       return `
         <tr data-idx="${idx}">
           <td class="mono text-slate-600 font-medium">${escapeHtml(v.car_id || '-')}</td>
           <td>
             <div class="cell-primary">${escapeHtml(v.plate)} <span class="tag-chip ml-1">${escapeHtml(v.branch)}</span></div>
-            <div class="cell-sub">${escapeHtml(v.driver)}</div>
           </td>
+          ${ageCellHtml}
           <td class="text-right tabular-nums">
             <div>${v.monthly_limit > 0 ? formatNumber(v.monthly_limit, 0) : '-'}</div>
             ${v.limit_pct !== null ? `<div class="cell-sub">${formatNumber(v.limit_pct, 0)}%</div>` : ''}
@@ -1527,7 +1733,7 @@
 
     tfoot.innerHTML = `
       <tr>
-        <td colspan="3" class="text-right">รวมทั้งหมด</td>
+        <td colspan="4" class="text-right">รวมทั้งหมด</td>
         <td class="text-right">
           <div>${formatNumber(sumPlans)}</div>
           <div class="text-[11px] font-normal text-slate-500">เสร็จ ${formatNumber(sumCompletedPlans)}</div>
@@ -1580,7 +1786,7 @@
     const tfoot = $('monthlyTableFoot');
 
     if (rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="12" class="empty-state">ไม่พบข้อมูลรายเดือนที่ตรงกับเงื่อนไข (ลองเลือกช่วงเวลา 3 เดือน, 6 เดือน หรือ ปีนี้)</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="13" class="empty-state">ไม่พบข้อมูลรายเดือนที่ตรงกับเงื่อนไข (ลองเลือกช่วงเวลา 3 เดือน, 6 เดือน หรือ ปีนี้)</td></tr>';
       tfoot.innerHTML = '';
       return;
     }
@@ -1617,13 +1823,21 @@
         kmPerPlan: r.km_per_plan,
       });
 
+      const monthlyAgeCellHtml = renderAgeCellHtml({
+        view: 'monthly',
+        plateKey: r.plate_key,
+        plate: r.plate,
+        monthKey: r.month,
+        age: r.vehicle_age || '',
+      });
+
       return `
         <tr>
           <td class="mono text-slate-600 font-medium">${escapeHtml(r.car_id || '-')}</td>
           <td>
             <div class="cell-primary">${escapeHtml(r.plate)}</div>
-            ${r.driver && r.driver !== '-' ? `<div class="cell-sub">${escapeHtml(r.driver)}</div>` : ''}
           </td>
+          ${monthlyAgeCellHtml}
           <td class="mono font-semibold text-slate-700">${escapeHtml(r.month)}</td>
           <td class="text-right tabular-nums">${r.monthly_limit > 0 ? formatNumber(r.monthly_limit, 0) : '-'}</td>
           <td class="text-right tabular-nums">
@@ -1648,7 +1862,7 @@
 
     tfoot.innerHTML = `
       <tr>
-        <td colspan="4" class="text-right">รวมทั้งหมด</td>
+        <td colspan="5" class="text-right">รวมทั้งหมด</td>
         <td class="text-right">
           <div>${formatNumber(sumPlans)}</div>
           <div class="text-[11px] font-normal text-slate-500">เสร็จ ${formatNumber(sumCompletedPlans)}</div>
@@ -1693,9 +1907,8 @@
       </tr>
       <tr>
         ${cols.map((c) => `
-          <th class="text-center pt-0.5 text-slate-800" title="${escapeHtml(c.driver || '')}">
+          <th class="text-center pt-0.5 text-slate-800">
             <div>${escapeHtml(c.plate)}</div>
-            ${c.driver && c.driver !== '-' && !c.plate.includes(`(${c.driver})`) ? `<div class="text-[10px] font-normal text-slate-400 max-w-[84px] truncate mx-auto">${escapeHtml(c.driver)}</div>` : ''}
           </th>
         `).join('')}
       </tr>
@@ -1854,42 +2067,413 @@
     }
   }
 
-  function exportCsv() {
-    if (!state.data) return;
-    let lines = [];
-    let filename = '';
-
-    if (state.view === 'monthly') {
-      if (!state.filteredMonthly.length) return;
-      lines.push(['CAR ID', 'ทะเบียนรถยนต์', 'ชื่อผู้ใช้งาน/พนักงานหลัก', 'ประจำเดือน', 'วงเงินบัตร/เดือน', 'จำนวนงาน/เดือน', 'งานที่เสร็จ/เดือน', 'ค่าน้ำมัน/เดือน', 'จำนวนลิตร/เดือน', 'ระยะทาง/เดือน', 'เฉลี่ย/ลิตร', 'ค่าเฉลี่ย/JOB (งานเสร็จ)', 'กม./ลิตร', 'บาท/กม.'].join(','));
-      state.filteredMonthly.forEach((r) => {
-        lines.push([
-          r.car_id, r.plate, r.driver || '-', r.month, r.monthly_limit, r.plans, r.completed_plans || 0, r.amount,
-          r.liters, r.distance_km, r.avg_price, r.cost_per_plan ?? '',
-          r.km_per_liter ?? '', r.baht_per_km ?? '',
-        ].map((x) => `"${String(x).replace(/"/g, '""')}"`).join(','));
-      });
-      filename = `fuel_monthly_${state.data.meta.start_date}_${state.data.meta.end_date}.csv`;
-    } else {
-      if (!state.filteredVehicles.length) return;
-      lines.push(['CAR ID', 'ทะเบียนรถ', 'สาขา', 'พนักงานหลัก', 'วงเงินบัตร/เดือน', 'จำนวนงาน', 'งานที่เสร็จ', 'ค่าน้ำมันรวม', 'จำนวนลิตร', 'ระยะทาง(กม.)', 'เฉลี่ย/ลิตร', 'ค่าเฉลี่ย/JOB (งานเสร็จ)', 'กม./ลิตร', 'บาท/กม.'].join(','));
-      state.filteredVehicles.forEach((v) => {
-        lines.push([
-          v.car_id, v.plate, v.branch, v.driver, v.monthly_limit, v.plans, v.completed_plans || 0,
-          v.total_amount, v.total_liters, v.valid_km, v.avg_price,
-          v.cost_per_plan ?? '', v.km_per_liter ?? '', v.baht_per_km ?? '',
-        ].map((x) => `"${String(x).replace(/"/g, '""')}"`).join(','));
-      });
-      filename = `fuel_vehicles_${state.data.meta.start_date}_${state.data.meta.end_date}.csv`;
-    }
-
-    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  function downloadBlobFile(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function gradeLabelThai(grade) {
+    if (grade === 'excellent') return 'ดีมาก';
+    if (grade === 'good') return 'ดี';
+    if (grade === 'fair') return 'พอใช้';
+    if (grade === 'poor') return 'ปรับปรุง';
+    return '-';
+  }
+
+  function excelHeatStyle(grade) {
+    if (grade === 'excellent') return 'background:#22c55e;color:#ffffff;font-weight:bold;text-align:center;';
+    if (grade === 'good') return 'background:#84cc16;color:#1a2e05;font-weight:bold;text-align:center;';
+    if (grade === 'fair') return 'background:#f59e0b;color:#ffffff;font-weight:bold;text-align:center;';
+    if (grade === 'poor') return 'background:#dc2626;color:#ffffff;font-weight:bold;text-align:center;';
+    return 'background:#f8fafc;color:#94a3b8;text-align:center;';
+  }
+
+  function computeSummaryTotals(rows) {
+    let sumPlans = 0;
+    let sumCompletedPlans = 0;
+    let sumAmount = 0;
+    let sumLiters = 0;
+    let sumKm = 0;
+    let wKm = 0;
+    let wLiters = 0;
+    let wCost = 0;
+
+    rows.forEach((v) => {
+      const plans = Number(v.plans) || 0;
+      const completed = Number(v.completed_plans) || 0;
+      const amt = Number(v.total_amount ?? v.amount) || 0;
+      const lit = Number(v.total_liters ?? v.liters) || 0;
+      const km = Number(v.valid_km ?? v.distance_km) || 0;
+      sumPlans += plans;
+      sumCompletedPlans += completed;
+      sumAmount += amt;
+      sumLiters += lit;
+      sumKm += km;
+      if (v.km_per_liter && km > 0) {
+        wKm += km;
+        wLiters += (v.valid_km_liters > 0 ? v.valid_km_liters : km / v.km_per_liter);
+        wCost += (v.valid_km_cost > 0 ? v.valid_km_cost : km * v.baht_per_km);
+      }
+    });
+
+    const totalAvgPrice = sumLiters > 0 ? sumAmount / sumLiters : 0;
+    const totalCostPerJob = sumCompletedPlans > 0 ? sumAmount / sumCompletedPlans : null;
+    const totalKmPerJob = sumKm > 0 && sumCompletedPlans > 0 ? sumKm / sumCompletedPlans : null;
+    const totalKml = wLiters > 0 ? wKm / wLiters : null;
+    const totalBpk = wKm > 0 ? wCost / wKm : null;
+
+    return {
+      sumPlans, sumCompletedPlans, sumAmount, sumLiters, sumKm,
+      totalAvgPrice, totalCostPerJob, totalKmPerJob, totalKml, totalBpk,
+    };
+  }
+
+  function exportExcel() {
+    if (!state.data) return;
+    const meta = state.data.meta || {};
+    const dateSlug = `${meta.start_date || 'all'}_${meta.end_date || 'all'}`;
+    const periodText = meta.start_date && meta.end_date
+      ? `${meta.range_label || ''} (${formatThaiDate(meta.start_date)} – ${formatThaiDate(meta.end_date)})`
+      : (meta.range_label || '');
+
+    let reportTitle = '';
+    let tableHtml = '';
+    let filename = '';
+    let includeLegend = false;
+
+    const thStyle = 'background:#0d6b57;color:#ffffff;font-weight:bold;padding:8px 10px;border:1px solid #cbd5e1;white-space:nowrap;';
+    const tdBase = 'padding:6px 10px;border:1px solid #e2e8f0;vertical-align:middle;';
+    const tdNum0 = `${tdBase}text-align:right;mso-number-format:"#,##0";`;
+    const tdNum2 = `${tdBase}text-align:right;mso-number-format:"#,##0.00";`;
+    const tdText = `${tdBase}mso-number-format:"\\@";`;
+    const tfBase = 'background:#f1f5f9;font-weight:bold;padding:8px 10px;border:1px solid #94a3b8;';
+
+    if (state.view === 'pivot') {
+      const pivot = state.data.pivots?.[state.pivotMode];
+      if (!pivot || !pivot.rows?.length) {
+        showToast('ไม่มีข้อมูล Pivot สำหรับส่งออก', 'error');
+        return;
+      }
+      const cols = pivot.columns || [];
+      const labelHeading = state.pivotMode === 'by_province' ? 'โซนจังหวัดที่เติมน้ำมัน' : 'สาขาแผนงาน (ser_plans)';
+      reportTitle = `รายงาน Pivot: ${labelHeading} × รถยนต์`;
+      filename = `fuel_pivot_${state.pivotMode}_${dateSlug}.xls`;
+
+      tableHtml = `
+        <table>
+          <thead>
+            <tr>
+              <th rowspan="2" style="${thStyle}text-align:left;">${escapeHtml(labelHeading)}</th>
+              ${cols.map((c) => `<th style="background:#334155;color:#e2e8f0;font-weight:bold;padding:5px 8px;border:1px solid #cbd5e1;text-align:center;mso-number-format:'\\@';">${escapeHtml(c.car_id || '-')}</th>`).join('')}
+              <th rowspan="2" style="${thStyle}text-align:right;">รวมทั้งหมด</th>
+            </tr>
+            <tr>
+              ${cols.map((c) => `<th style="${thStyle}text-align:center;">${escapeHtml(c.plate)}</th>`).join('')}
+            </tr>
+          </thead>
+          <tbody>
+            ${pivot.rows.map((r) => `
+              <tr>
+                <td style="${tdText}font-weight:bold;">${escapeHtml(r.label)}</td>
+                ${cols.map((c) => {
+                  const val = r.cells[c.plate_key] || 0;
+                  return `<td style="${tdBase}text-align:center;${val > 0 ? 'mso-number-format:"#,##0";' : 'color:#94a3b8;'}">${val > 0 ? val : '-'}</td>`;
+                }).join('')}
+                <td style="${tdNum0}font-weight:bold;">${r.total}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+          <tfoot>
+            <tr>
+              <td style="${tfBase}">รวมทั้งหมด</td>
+              ${cols.map((c) => `<td style="${tfBase}text-align:center;mso-number-format:'#,##0';">${pivot.col_totals[c.plate_key] || 0}</td>`).join('')}
+              <td style="${tfBase}text-align:right;color:#0d6b57;mso-number-format:'#,##0';">${pivot.grand_total}</td>
+            </tr>
+          </tfoot>
+        </table>
+      `;
+    } else if (state.view === 'monthly') {
+      const rows = state.filteredMonthly;
+      if (!rows.length) {
+        showToast('ไม่มีข้อมูลรายเดือนสำหรับส่งออก', 'error');
+        return;
+      }
+      reportTitle = 'รายงานสรุปการใช้น้ำมัน & อัตราสิ้นเปลืองรายเดือน (รายคัน)';
+      filename = `fuel_monthly_${dateSlug}.xls`;
+      includeLegend = true;
+      const tot = computeSummaryTotals(rows);
+
+      tableHtml = `
+        <table>
+          <thead>
+            <tr>
+              <th style="${thStyle}">CAR ID</th>
+              <th style="${thStyle}">ทะเบียนรถยนต์</th>
+              <th style="${thStyle}">สาขา</th>
+              <th style="${thStyle}">อายุรถ</th>
+              <th style="${thStyle}">ประจำเดือน</th>
+              <th style="${thStyle}text-align:right;">วงเงินบัตร/เดือน</th>
+              <th style="${thStyle}text-align:right;">จำนวนงาน</th>
+              <th style="${thStyle}text-align:right;">งานที่เสร็จ</th>
+              <th style="${thStyle}text-align:right;">ค่าน้ำมัน/เดือน (฿)</th>
+              <th style="${thStyle}text-align:right;">จำนวนลิตร</th>
+              <th style="${thStyle}text-align:right;">ระยะทาง (กม.)</th>
+              <th style="${thStyle}text-align:right;">กม./งาน</th>
+              <th style="${thStyle}text-align:right;">เฉลี่ย/ลิตร</th>
+              <th style="${thStyle}text-align:right;">ค่าเฉลี่ย/JOB</th>
+              <th style="${thStyle}text-align:center;">กม./ลิตร</th>
+              <th style="${thStyle}text-align:center;">บาท/กม.</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map((r) => `
+              <tr>
+                <td style="${tdText}text-align:center;">${escapeHtml(r.car_id || '-')}</td>
+                <td style="${tdText}font-weight:bold;">${escapeHtml(r.plate)}</td>
+                <td style="${tdText}text-align:center;">${escapeHtml(r.branch || '-')}</td>
+                <td style="${tdText}text-align:center;">${escapeHtml(r.vehicle_age || '-')}</td>
+                <td style="${tdText}text-align:center;">${escapeHtml(r.month)}</td>
+                <td style="${tdNum0}">${r.monthly_limit > 0 ? r.monthly_limit : ''}</td>
+                <td style="${tdNum0}">${r.plans}</td>
+                <td style="${tdNum0}">${r.completed_plans || 0}</td>
+                <td style="${tdNum2}font-weight:bold;">${r.amount}</td>
+                <td style="${tdNum2}">${r.liters}</td>
+                <td style="${tdNum0}">${r.distance_km > 0 ? r.distance_km : ''}</td>
+                <td style="${tdNum2}">${r.km_per_plan ?? ''}</td>
+                <td style="${tdNum2}">${r.avg_price}</td>
+                <td style="${tdNum2}color:#e11d48;font-weight:bold;">${r.cost_per_plan ?? ''}</td>
+                <td style="${tdBase}${excelHeatStyle(r.kml_grade)}mso-number-format:'#,##0.00';">${r.km_per_liter ?? '-'}</td>
+                <td style="${tdBase}${excelHeatStyle(r.bpk_grade)}mso-number-format:'#,##0.00';">${r.baht_per_km ?? '-'}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+          <tfoot>
+            <tr>
+              <td colspan="6" style="${tfBase}text-align:right;">รวมทั้งหมด (${formatNumber(rows.length)} แถว)</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0';">${tot.sumPlans}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0';">${tot.sumCompletedPlans}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0.00';">${tot.sumAmount.toFixed(2)}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0.00';">${tot.sumLiters.toFixed(2)}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0';">${tot.sumKm > 0 ? roundKm(tot.sumKm) : ''}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0.00';">${tot.totalKmPerJob !== null ? tot.totalKmPerJob.toFixed(2) : ''}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0.00';">${tot.totalAvgPrice.toFixed(2)}</td>
+              <td style="${tfBase}text-align:right;color:#e11d48;mso-number-format:'#,##0.00';">${tot.totalCostPerJob !== null ? tot.totalCostPerJob.toFixed(2) : ''}</td>
+              <td style="${tfBase}text-align:center;mso-number-format:'#,##0.00';">${tot.totalKml !== null ? tot.totalKml.toFixed(2) : '-'}</td>
+              <td style="${tfBase}text-align:center;mso-number-format:'#,##0.00';">${tot.totalBpk !== null ? tot.totalBpk.toFixed(2) : '-'}</td>
+            </tr>
+          </tfoot>
+        </table>
+      `;
+    } else {
+      const rows = state.filteredVehicles;
+      if (!rows.length) {
+        showToast('ไม่มีข้อมูลสรุปรายคันสำหรับส่งออก', 'error');
+        return;
+      }
+      reportTitle = 'รายงานสรุปการใช้น้ำมัน & อัตราสิ้นเปลืองรายคัน (Heatmap)';
+      filename = `fuel_vehicles_report_${dateSlug}.xls`;
+      includeLegend = true;
+      const tot = computeSummaryTotals(rows);
+
+      tableHtml = `
+        <table>
+          <thead>
+            <tr>
+              <th style="${thStyle}">CAR ID</th>
+              <th style="${thStyle}">ทะเบียนรถยนต์</th>
+              <th style="${thStyle}">สาขา</th>
+              <th style="${thStyle}">อายุรถ</th>
+              <th style="${thStyle}text-align:right;">วงเงินบัตร/เดือน</th>
+              <th style="${thStyle}text-align:right;">% วงเงิน</th>
+              <th style="${thStyle}text-align:right;">จำนวนงาน</th>
+              <th style="${thStyle}text-align:right;">งานที่เสร็จ</th>
+              <th style="${thStyle}text-align:right;">ค่าน้ำมันที่เติม (฿)</th>
+              <th style="${thStyle}text-align:right;">จำนวนลิตร</th>
+              <th style="${thStyle}text-align:right;">ระยะทาง (กม.)</th>
+              <th style="${thStyle}text-align:right;">กม./งาน</th>
+              <th style="${thStyle}text-align:right;">เฉลี่ย/ลิตร</th>
+              <th style="${thStyle}text-align:right;">ค่าเฉลี่ย/JOB</th>
+              <th style="${thStyle}text-align:center;">กม./ลิตร</th>
+              <th style="${thStyle}text-align:center;">บาท/กม.</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map((v) => `
+              <tr>
+                <td style="${tdText}text-align:center;">${escapeHtml(v.car_id || '-')}</td>
+                <td style="${tdText}font-weight:bold;">${escapeHtml(v.plate)}</td>
+                <td style="${tdText}text-align:center;">${escapeHtml(v.branch || '-')}</td>
+                <td style="${tdText}text-align:center;">${escapeHtml(v.vehicle_age || '-')}</td>
+                <td style="${tdNum0}">${v.monthly_limit > 0 ? v.monthly_limit : ''}</td>
+                <td style="${tdNum2}">${v.limit_pct !== null && v.limit_pct !== undefined ? v.limit_pct : ''}</td>
+                <td style="${tdNum0}">${v.plans}</td>
+                <td style="${tdNum0}">${v.completed_plans || 0}</td>
+                <td style="${tdNum2}font-weight:bold;">${v.total_amount}</td>
+                <td style="${tdNum2}">${v.total_liters}</td>
+                <td style="${tdNum0}">${v.valid_km > 0 ? v.valid_km : ''}</td>
+                <td style="${tdNum2}">${v.km_per_plan ?? ''}</td>
+                <td style="${tdNum2}">${v.avg_price}</td>
+                <td style="${tdNum2}color:#e11d48;font-weight:bold;">${v.cost_per_plan ?? ''}</td>
+                <td style="${tdBase}${excelHeatStyle(v.kml_grade)}mso-number-format:'#,##0.00';">${v.km_per_liter ?? '-'}</td>
+                <td style="${tdBase}${excelHeatStyle(v.bpk_grade)}mso-number-format:'#,##0.00';">${v.baht_per_km ?? '-'}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+          <tfoot>
+            <tr>
+              <td colspan="6" style="${tfBase}text-align:right;">รวมทั้งหมด (${formatNumber(rows.length)} คัน)</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0';">${tot.sumPlans}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0';">${tot.sumCompletedPlans}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0.00';">${tot.sumAmount.toFixed(2)}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0.00';">${tot.sumLiters.toFixed(2)}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0';">${tot.sumKm > 0 ? roundKm(tot.sumKm) : ''}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0.00';">${tot.totalKmPerJob !== null ? tot.totalKmPerJob.toFixed(2) : ''}</td>
+              <td style="${tfBase}text-align:right;mso-number-format:'#,##0.00';">${tot.totalAvgPrice.toFixed(2)}</td>
+              <td style="${tfBase}text-align:right;color:#e11d48;mso-number-format:'#,##0.00';">${tot.totalCostPerJob !== null ? tot.totalCostPerJob.toFixed(2) : ''}</td>
+              <td style="${tfBase}text-align:center;mso-number-format:'#,##0.00';">${tot.totalKml !== null ? tot.totalKml.toFixed(2) : '-'}</td>
+              <td style="${tfBase}text-align:center;mso-number-format:'#,##0.00';">${tot.totalBpk !== null ? tot.totalBpk.toFixed(2) : '-'}</td>
+            </tr>
+          </tfoot>
+        </table>
+      `;
+    }
+
+    const legendHtml = includeLegend ? `
+      <br>
+      <table>
+        <tr>
+          <td colspan="4" style="font-weight:bold;padding:6px 8px;background:#f8fafc;border:1px solid #cbd5e1;">เกณฑ์ระดับอัตราสิ้นเปลืองน้ำมัน (Bug Solutions)</td>
+        </tr>
+        <tr>
+          <td style="background:#22c55e;color:#ffffff;font-weight:bold;padding:5px 10px;border:1px solid #cbd5e1;">ดีมาก: &gt; 13.0 กม./ลิตร | &lt; 2.60 ฿/กม.</td>
+          <td style="background:#84cc16;color:#1a2e05;font-weight:bold;padding:5px 10px;border:1px solid #cbd5e1;">ดี: 11.0 – 12.9 กม./ลิตร | 2.60 – 3.10 ฿/กม.</td>
+          <td style="background:#f59e0b;color:#ffffff;font-weight:bold;padding:5px 10px;border:1px solid #cbd5e1;">พอใช้: 9.0 – 10.9 กม./ลิตร | 3.11 – 3.80 ฿/กม.</td>
+          <td style="background:#dc2626;color:#ffffff;font-weight:bold;padding:5px 10px;border:1px solid #cbd5e1;">ปรับปรุง: &lt; 9.0 กม./ลิตร | &gt; 3.80 ฿/กม.</td>
+        </tr>
+      </table>
+    ` : '';
+
+    const docHtml = `
+      <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
+      <head>
+        <meta charset="utf-8">
+        <style>
+          body { font-family: "Tahoma", "IBM Plex Sans Thai", sans-serif; font-size: 11pt; }
+          table { border-collapse: collapse; }
+        </style>
+      </head>
+      <body>
+        <div style="font-size:14pt;font-weight:bold;color:#0f172a;margin-bottom:4px;">${escapeHtml(reportTitle)}</div>
+        <div style="font-size:10pt;color:#475569;margin-bottom:10px;">ช่วงข้อมูล: ${escapeHtml(periodText)} · ส่งออกเมื่อ ${escapeHtml(new Date().toLocaleString('th-TH'))}</div>
+        ${tableHtml}
+        ${legendHtml}
+      </body>
+      </html>
+    `;
+
+    const blob = new Blob(['\uFEFF' + docHtml], { type: 'application/vnd.ms-excel;charset=utf-8;' });
+    downloadBlobFile(blob, filename);
+    showToast(`ส่งออกไฟล์ Excel (${filename}) เรียบร้อยแล้ว`, 'success');
+  }
+
+  function exportCsv() {
+    if (!state.data) return;
+    const meta = state.data.meta || {};
+    const dateSlug = `${meta.start_date || 'all'}_${meta.end_date || 'all'}`;
+    const q = (x) => `"${String(x ?? '').replace(/"/g, '""')}"`;
+    const lines = [];
+    let filename = '';
+
+    if (state.view === 'pivot') {
+      const pivot = state.data.pivots?.[state.pivotMode];
+      if (!pivot || !pivot.rows?.length) {
+        showToast('ไม่มีข้อมูล Pivot สำหรับส่งออก', 'error');
+        return;
+      }
+      const cols = pivot.columns || [];
+      const labelHeading = state.pivotMode === 'by_province' ? 'โซนจังหวัดที่เติมน้ำมัน' : 'สาขาแผนงาน (ser_plans)';
+      lines.push([labelHeading, ...cols.map((c) => `${c.car_id && c.car_id !== '-' ? `[${c.car_id}] ` : ''}${c.plate}`), 'รวมทั้งหมด'].map(q).join(','));
+      pivot.rows.forEach((r) => {
+        lines.push([r.label, ...cols.map((c) => r.cells[c.plate_key] || 0), r.total].map(q).join(','));
+      });
+      lines.push(['รวมทั้งหมด', ...cols.map((c) => pivot.col_totals[c.plate_key] || 0), pivot.grand_total].map(q).join(','));
+      filename = `fuel_pivot_${state.pivotMode}_${dateSlug}.csv`;
+    } else if (state.view === 'monthly') {
+      if (!state.filteredMonthly.length) {
+        showToast('ไม่มีข้อมูลรายเดือนสำหรับส่งออก', 'error');
+        return;
+      }
+      const tot = computeSummaryTotals(state.filteredMonthly);
+      lines.push(['CAR ID', 'ทะเบียนรถยนต์', 'สาขา', 'อายุรถ', 'ประจำเดือน', 'วงเงินบัตร/เดือน', 'จำนวนงาน/เดือน', 'งานที่เสร็จ/เดือน', 'ค่าน้ำมัน/เดือน', 'จำนวนลิตร/เดือน', 'ระยะทาง/เดือน', 'กม./งาน', 'เฉลี่ย/ลิตร', 'ค่าเฉลี่ย/JOB (งานเสร็จ)', 'กม./ลิตร', 'เกรด กม./ลิตร', 'บาท/กม.', 'เกรด บาท/กม.'].map(q).join(','));
+      state.filteredMonthly.forEach((r) => {
+        lines.push([
+          r.car_id, r.plate, r.branch || '-', r.vehicle_age || '', r.month, r.monthly_limit, r.plans, r.completed_plans || 0, r.amount,
+          r.liters, r.distance_km, r.km_per_plan ?? '', r.avg_price, r.cost_per_plan ?? '',
+          r.km_per_liter ?? '', gradeLabelThai(r.kml_grade), r.baht_per_km ?? '', gradeLabelThai(r.bpk_grade),
+        ].map(q).join(','));
+      });
+      lines.push([
+        '', 'รวมทั้งหมด', '', '', '', '', tot.sumPlans, tot.sumCompletedPlans, tot.sumAmount.toFixed(2),
+        tot.sumLiters.toFixed(2), tot.sumKm > 0 ? roundKm(tot.sumKm) : '', tot.totalKmPerJob !== null ? tot.totalKmPerJob.toFixed(2) : '',
+        tot.totalAvgPrice.toFixed(2), tot.totalCostPerJob !== null ? tot.totalCostPerJob.toFixed(2) : '',
+        tot.totalKml !== null ? tot.totalKml.toFixed(2) : '', '', tot.totalBpk !== null ? tot.totalBpk.toFixed(2) : '', '',
+      ].map(q).join(','));
+      filename = `fuel_monthly_${dateSlug}.csv`;
+    } else {
+      if (!state.filteredVehicles.length) {
+        showToast('ไม่มีข้อมูลสรุปรายคันสำหรับส่งออก', 'error');
+        return;
+      }
+      const tot = computeSummaryTotals(state.filteredVehicles);
+      lines.push(['CAR ID', 'ทะเบียนรถ', 'สาขา', 'อายุรถ', 'วงเงินบัตร/เดือน', '% วงเงิน', 'จำนวนงาน', 'งานที่เสร็จ', 'ค่าน้ำมันรวม', 'จำนวนลิตร', 'ระยะทาง(กม.)', 'กม./งาน', 'เฉลี่ย/ลิตร', 'ค่าเฉลี่ย/JOB (งานเสร็จ)', 'กม./ลิตร', 'เกรด กม./ลิตร', 'บาท/กม.', 'เกรด บาท/กม.'].map(q).join(','));
+      state.filteredVehicles.forEach((v) => {
+        lines.push([
+          v.car_id, v.plate, v.branch, v.vehicle_age || '', v.monthly_limit, v.limit_pct ?? '', v.plans, v.completed_plans || 0,
+          v.total_amount, v.total_liters, v.valid_km, v.km_per_plan ?? '', v.avg_price,
+          v.cost_per_plan ?? '', v.km_per_liter ?? '', gradeLabelThai(v.kml_grade), v.baht_per_km ?? '', gradeLabelThai(v.bpk_grade),
+        ].map(q).join(','));
+      });
+      lines.push([
+        '', 'รวมทั้งหมด', '', '', '', '', tot.sumPlans, tot.sumCompletedPlans, tot.sumAmount.toFixed(2),
+        tot.sumLiters.toFixed(2), tot.sumKm > 0 ? roundKm(tot.sumKm) : '', tot.totalKmPerJob !== null ? tot.totalKmPerJob.toFixed(2) : '',
+        tot.totalAvgPrice.toFixed(2), tot.totalCostPerJob !== null ? tot.totalCostPerJob.toFixed(2) : '',
+        tot.totalKml !== null ? tot.totalKml.toFixed(2) : '', '', tot.totalBpk !== null ? tot.totalBpk.toFixed(2) : '', '',
+      ].map(q).join(','));
+      filename = `fuel_vehicles_${dateSlug}.csv`;
+    }
+
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    downloadBlobFile(blob, filename);
+    showToast(`ส่งออกไฟล์ CSV (${filename}) เรียบร้อยแล้ว`, 'success');
+  }
+
+  function printReport() {
+    if (!state.data) return;
+    if (state.editingCell || state.editingAgeCell) {
+      state.editingCell = null;
+      state.editingAgeCell = null;
+      renderActiveView();
+    }
+    const meta = state.data.meta || {};
+    const viewLabels = {
+      summary: 'สรุปรายคัน (Heatmap)',
+      monthly: 'สรุปรายเดือน (รายคัน)',
+      pivot: state.pivotMode === 'by_province' ? 'Pivot จังหวัดที่เติมน้ำมัน × รถ' : 'Pivot สาขาแผนงาน × รถ',
+    };
+    const periodText = meta.start_date && meta.end_date
+      ? `${meta.range_label || ''} (${formatThaiDate(meta.start_date)} – ${formatThaiDate(meta.end_date)})`
+      : (meta.range_label || '');
+    const printMetaEl = $('vehPrintMeta');
+    if (printMetaEl) {
+      printMetaEl.textContent = `มุมมอง: ${viewLabels[state.view] || ''} · ช่วงข้อมูล: ${periodText} · พิมพ์เมื่อ ${new Date().toLocaleString('th-TH')}`;
+    }
+    window.print();
   }
 
   async function loadPage(options) {
@@ -1901,6 +2485,7 @@
       }
     });
     state.editingCell = null;
+    state.editingAgeCell = null;
     state.data = data;
 
     // กรณีรันบนเซิร์ฟเวอร์แบบ read-only (เช่น Vercel ที่ยังไม่ได้สร้างตาราง DB) ให้นำค่าที่เก็บใน localStorage มาประยุกต์ใช้ด้วย
@@ -1910,6 +2495,14 @@
       if (localList.length > 0) {
         applyOverrideChangesToLocalData(localList, data);
       }
+    }
+    if (data.meta?.vehicle_meta_storage === 'ephemeral') {
+      const localAges = readLocalAges();
+      Object.values(localAges).forEach((item) => {
+        if (item && item.plate_key) {
+          applyVehicleAgeToLocalData(item.plate_key, item.vehicle_age || '', item.vehicle_age_sort ?? null, data);
+        }
+      });
     }
 
     renderKpis(data);
@@ -1921,6 +2514,34 @@
   }
 
   function handleDistanceTableClick(e, view) {
+    const ageActionBtn = e.target.closest('[data-age-action]');
+    if (ageActionBtn) {
+      e.stopPropagation();
+      const act = ageActionBtn.dataset.ageAction;
+      if (act === 'save') commitAgeInlineEdit();
+      else if (act === 'clear') clearAgeInlineEdit();
+      else if (act === 'cancel') cancelAgeInlineEdit();
+      return true;
+    }
+
+    const ageEditBtn = e.target.closest('[data-age-edit]');
+    if (ageEditBtn) {
+      e.stopPropagation();
+      const pk = ageEditBtn.dataset.plateKey;
+      const monthKey = ageEditBtn.dataset.monthKey || '';
+      const v = (state.data?.vehicles || []).find((item) => item.plate_key === pk)
+        || (state.data?.vehicle_monthly || []).find((item) => item.plate_key === pk);
+      if (!v) return true;
+      startAgeInlineEdit({
+        view,
+        plateKey: v.plate_key,
+        plate: v.plate,
+        monthKey,
+        currentAge: v.vehicle_age || '',
+      });
+      return true;
+    }
+
     const actionBtn = e.target.closest('[data-dist-action]');
     if (actionBtn) {
       e.stopPropagation();
@@ -1985,6 +2606,18 @@
   }
 
   function handleDistanceTableKeydown(e) {
+    if (e.target.classList?.contains('age-inline-input')) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        commitAgeInlineEdit();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelAgeInlineEdit();
+      }
+      return;
+    }
     if (!e.target.classList?.contains('dist-inline-input')) return;
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -2023,6 +2656,7 @@
       btn.addEventListener('click', () => {
         state.view = btn.dataset.view;
         state.editingCell = null;
+        state.editingAgeCell = null;
         document.querySelectorAll('.veh-view-tab').forEach((b) => b.classList.toggle('active', b === btn));
         renderActiveView();
       });
@@ -2124,7 +2758,9 @@
       if (state.data) renderVehicleTrendLineChart(state.data);
     });
     $('exportVehTrendPngBtn')?.addEventListener('click', exportVehicleTrendChartPng);
-    $('exportVehCsvBtn').addEventListener('click', exportCsv);
+    $('exportVehExcelBtn')?.addEventListener('click', exportExcel);
+    $('exportVehCsvBtn')?.addEventListener('click', exportCsv);
+    $('printVehReportBtn')?.addEventListener('click', printReport);
 
     initShell(loadPage);
   });

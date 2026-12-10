@@ -6,8 +6,8 @@ require_once dirname(__DIR__) . '/includes/layout.php';
 
 renderLayoutStart([
     'active' => 'import',
-    'title' => 'นำเข้าข้อมูล CSV (ser_fleet_card)',
-    'heading' => 'นำเข้าข้อมูล CSV ฟลีทการ์ด',
+    'title' => 'นำเข้าข้อมูล CSV / Excel (ser_fleet_card)',
+    'heading' => 'นำเข้าข้อมูล CSV / Excel ฟลีทการ์ด',
     'script' => 'assets/import.js',
     'hide_period_filter' => true,
 ]);
@@ -35,7 +35,7 @@ renderLayoutStart([
   <div class="flex items-start justify-between gap-3 flex-wrap mb-4">
     <div>
       <h2 class="text-base font-semibold text-slate-900">นำเข้าข้อมูลเข้าสู่ตาราง <span class="font-mono text-brand-700">ser_fleet_card</span></h2>
-      <p class="text-xs sm:text-sm text-slate-500 mt-1">เลือกอัปโหลดไฟล์ CSV หรือคัดลอกตารางจาก Excel / Google Sheets แล้ววางได้ทันที พร้อมตรวจสอบข้อมูลซ้ำอัตโนมัติ</p>
+      <p class="text-xs sm:text-sm text-slate-500 mt-1">เลือกอัปโหลดไฟล์ Excel (.xls, .xlsx), ไฟล์ CSV หรือคัดลอกตารางจาก Excel / Google Sheets แล้ววางได้ทันที พร้อมตรวจสอบข้อมูลซ้ำอัตโนมัติ</p>
     </div>
     <a href="api/import_fleet_card.php?action=template" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs sm:text-sm font-semibold transition-colors shrink-0">
       <svg class="w-4 h-4 text-slate-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -47,7 +47,7 @@ renderLayoutStart([
   <div class="flex items-center gap-2 mb-4" role="tablist">
     <button type="button" class="table-tab import-mode-tab active" data-mode="file">
       <span class="table-tab-dot" style="--tab-color:#0d6b57"></span>
-      <span>อัปโหลดไฟล์ CSV</span>
+      <span>อัปโหลดไฟล์ CSV / Excel (.xls, .xlsx)</span>
     </button>
     <button type="button" class="table-tab import-mode-tab" data-mode="paste">
       <span class="table-tab-dot" style="--tab-color:#0284c7"></span>
@@ -56,14 +56,19 @@ renderLayoutStart([
   </div>
 
   <!-- Mode 1: File Dropzone -->
-  <div id="modeFileWrap">
+  <div id="modeFileWrap" class="space-y-3">
     <div id="dropZone" class="border-2 border-dashed border-slate-300 hover:border-brand-600/60 rounded-2xl bg-slate-50/70 hover:bg-brand-50/30 transition-all p-8 sm:p-10 text-center cursor-pointer">
-      <input id="csvFileInput" type="file" accept=".csv,text/csv" class="hidden">
+      <input id="csvFileInput" type="file" accept=".xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" class="hidden">
       <div class="w-12 h-12 rounded-2xl bg-white border border-slate-200 shadow-xs text-brand-600 grid place-items-center mx-auto mb-3">
         <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
       </div>
-      <div class="text-sm sm:text-base font-semibold text-slate-800">ลากไฟล์ CSV มาวางที่นี่ หรือคลิกเพื่อเลือกไฟล์</div>
-      <div id="selectedFileLabel" class="text-xs text-slate-500 mt-1.5">รองรับไฟล์ .csv ขนาดไม่เกิน 15 MB (ต้องมีอย่างน้อยคอลัมน์ "วันที่ทำรายการ" และ "ทะเบียนรถ")</div>
+      <div class="text-sm sm:text-base font-semibold text-slate-800">ลากไฟล์ Excel (.xls, .xlsx) หรือ CSV มาวางที่นี่ หรือคลิกเพื่อเลือกไฟล์</div>
+      <div id="selectedFileLabel" class="text-xs text-slate-500 mt-1.5">รองรับไฟล์ .xls, .xlsx, .csv ขนาดไม่เกิน 15 MB (ต้องมีอย่างน้อยคอลัมน์ "วันที่ทำรายการ" และ "ทะเบียนรถ")</div>
+    </div>
+
+    <div id="sheetSelectBar" class="hidden rounded-xl bg-brand-50/70 border border-brand-600/20 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+      <div class="text-xs text-brand-800 font-medium">พบหลายชีตในไฟล์ Excel เลือกชีตที่ต้องการนำเข้า:</div>
+      <select id="excelSheetSelect" aria-label="เลือกชีตในไฟล์ Excel" class="px-3 py-1.5 rounded-lg border border-brand-600/30 bg-white text-xs sm:text-sm font-medium text-slate-800 focus:border-brand-600 outline-none cursor-pointer"></select>
     </div>
   </div>
 

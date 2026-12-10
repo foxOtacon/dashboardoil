@@ -364,7 +364,7 @@
       <tr data-idx="${idx}">
         <td>
           <div class="cell-primary">${escapeHtml(v.plate)}</div>
-          <div class="cell-sub">${escapeHtml(v.driver)} · ${escapeHtml(v.main_fuel)}</div>
+          <div class="cell-sub">${escapeHtml(v.main_fuel)}</div>
         </td>
         <td><span class="tag-chip">${escapeHtml(v.branch)}</span></td>
         <td class="text-right tabular-nums">
@@ -443,7 +443,6 @@
           <td class="r3m-sticky-1 font-semibold text-slate-700">${escapeHtml(v.branch === 'ไม่ระบุ (ไม่มีแผนงาน)' ? 'ไม่ระบุ' : v.branch)}</td>
           <td class="r3m-sticky-2">
             <div class="font-bold text-slate-900">${escapeHtml(v.plate)}</div>
-            ${v.driver && v.driver !== '-' && !v.plate.includes(`(${v.driver})`) ? `<div class="text-[10.5px] font-normal text-slate-500 max-w-[148px] truncate" title="${escapeHtml(v.driver)}">${escapeHtml(v.driver)}</div>` : ''}
           </td>
           <td class="r3m-sticky-3 text-right font-semibold text-slate-900">${v.monthly_limit > 0 ? formatNumber(v.monthly_limit, 2) : '-'}</td>
           ${mData.map((m) => `
@@ -611,7 +610,6 @@
           <td class="mono text-slate-600 font-medium">${escapeHtml(v.car_id || '-')}</td>
           <td>
             <div class="cell-primary">${escapeHtml(v.plate)} <span class="tag-chip ml-1">${escapeHtml(v.branch)}</span></div>
-            <div class="cell-sub">${escapeHtml(v.driver)}</div>
           </td>
           ${cellsHtml}
           <td class="text-right">${momCell}</td>

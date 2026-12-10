@@ -21,6 +21,7 @@ function renderLayoutStart(array $opts): void
     $scriptPath = (string)$opts['script'];
     $hidePeriod = !empty($opts['hide_period_filter']);
     $needsCharts = in_array($active, ['overview', 'vehicles', 'persons'], true);
+    $needsSheetJs = ($active === 'import');
 
     $rootDir = dirname(__DIR__);
     $assetUrl = static function (string $relPath) use ($rootDir): string {
@@ -72,9 +73,16 @@ function renderLayoutStart(array $opts): void
                 [
                     'key' => 'import',
                     'href' => 'import.php',
-                    'label' => 'นำเข้าข้อมูล CSV',
-                    'desc' => 'อัปโหลดเข้า ser_fleet_card',
+                    'label' => 'นำเข้าข้อมูล CSV / Excel',
+                    'desc' => 'อัปโหลด .xls, .xlsx, .csv',
                     'icon' => '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
+                ],
+                [
+                    'key' => 'duplicates',
+                    'href' => 'duplicates.php',
+                    'label' => 'ตรวจเช็ครายการซ้ำ',
+                    'desc' => 'ค้นหา & ลบบิลซ้ำในระบบ',
+                    'icon' => '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
                 ],
             ],
         ],
@@ -115,6 +123,9 @@ function renderLayoutStart(array $opts): void
   <link rel="stylesheet" href="<?= $styleUrl ?>">
   <?php if ($needsCharts): ?>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+  <?php endif; ?>
+  <?php if ($needsSheetJs): ?>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js" defer></script>
   <?php endif; ?>
   <script src="<?= $commonJsUrl ?>" defer></script>
   <script src="<?= $pageJsUrl ?>" defer></script>
@@ -316,7 +327,7 @@ function renderLayoutEnd(bool $hasModal = true, string $modalTitle = 'ราย�
         ],
         [
             'href' => 'import.php',
-            'label' => 'นำเข้า CSV',
+            'label' => 'นำเข้าไฟล์',
             'active' => ($currentScript === 'import.php' || $pageParam === 'import'),
             'icon' => '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
         ],

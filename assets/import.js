@@ -3,9 +3,15 @@
 
   const { $, escapeHtml, formatNumber, formatBaht, formatThaiDate, debounce, clearFuelCache } = window.FuelApp;
 
+  const FILE_HINT_TEXT = 'รองรับไฟล์ .xls, .xlsx, .csv ขนาดไม่เกิน 15 MB (ต้องมีอย่างน้อยคอลัมน์ "วันที่ทำรายการ" และ "ทะเบียนรถ")';
+  const MAX_FILE_BYTES = 15 * 1024 * 1024;
+
   const state = {
     mode: 'file', // 'file' | 'paste'
     file: null,
+    workbook: null,
+    selectedSheet: '',
+    convertedCsv: null,
     pastedText: '',
     preview: null,
     pvFilter: 'all', // 'all' | 'new' | 'dup'
@@ -13,6 +19,230 @@
     pvRenderLimit: 200,
     busy: false,
   };
+
+  function pad2(n) {
+    return String(Math.floor(Math.abs(Number(n) || 0))).padStart(2, '0');
+  }
+
+  function isExcelFile(file) {
+    if (!file) return false;
+    const name = String(file.name || '').toLowerCase();
+    if (/\.(xls|xlsx|xlsm|xlsb)$/.test(name)) return true;
+    const type = String(file.type || '').toLowerCase();
+    return type.includes('excel') || type.includes('spreadsheetml') || type === 'application/vnd.ms-excel';
+  }
+
+  function ensureSheetJsLoaded() {
+    if (window.XLSX && typeof window.XLSX.read === 'function') {
+      return Promise.resolve(window.XLSX);
+    }
+    return new Promise((resolve, reject) => {
+      const existing = document.querySelector('script[data-sheetjs-fallback="1"]');
+      if (existing) {
+        existing.addEventListener('load', () => resolve(window.XLSX));
+        existing.addEventListener('error', () => reject(new Error('ไม่สามารถโหลดตัวอ่านไฟล์ Excel (SheetJS) ได้')));
+        return;
+      }
+      const s = document.createElement('script');
+      s.src = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
+      s.dataset.sheetjsFallback = '1';
+      s.onload = () => {
+        if (window.XLSX && typeof window.XLSX.read === 'function') {
+          resolve(window.XLSX);
+        } else {
+          reject(new Error('โหลดตัวอ่านไฟล์ Excel ไม่สำเร็จ'));
+        }
+      };
+      s.onerror = () => reject(new Error('ไม่สามารถโหลดตัวอ่านไฟล์ Excel ได้ กรุณาตรวจสอบการเชื่อมต่ออินเทอร์เน็ตหรือแปลงเป็น CSV'));
+      document.head.appendChild(s);
+    });
+  }
+
+  function decodeBytesWithThaiFallback(uint8) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(uint8);
+    } catch (_) {
+      try {
+        return new TextDecoder('windows-874').decode(uint8);
+      } catch (__) {
+        return new TextDecoder('utf-8').decode(uint8);
+      }
+    }
+  }
+
+  function formatExcelCell(cell, XLSX) {
+    if (!cell) return '';
+
+    if (cell.t === 'd' && cell.v instanceof Date && !Number.isNaN(cell.v.getTime())) {
+      const y = cell.v.getFullYear();
+      const m = cell.v.getMonth() + 1;
+      const d = cell.v.getDate();
+      const H = cell.v.getHours();
+      const M = cell.v.getMinutes();
+      const S = cell.v.getSeconds();
+      if (y <= 1900) {
+        return `${pad2(H)}:${pad2(M)}:${pad2(S)}`;
+      }
+      if (H || M || S) {
+        return `${y}-${pad2(m)}-${pad2(d)} ${pad2(H)}:${pad2(M)}:${pad2(S)}`;
+      }
+      return `${y}-${pad2(m)}-${pad2(d)}`;
+    }
+
+    if (cell.t === 'n' && typeof cell.v === 'number') {
+      const fmt = typeof cell.z === 'string' ? cell.z : '';
+      const isDateFmt = fmt !== '' && XLSX?.SSF?.is_date?.(fmt);
+      if (isDateFmt && XLSX?.SSF?.parse_date_code) {
+        const dc = XLSX.SSF.parse_date_code(cell.v);
+        if (dc) {
+          if (cell.v >= 0 && cell.v < 1) {
+            return `${pad2(dc.H)}:${pad2(dc.M)}:${pad2(dc.S)}`;
+          }
+          if (dc.y >= 1901 && dc.y <= 2650) {
+            const datePart = `${dc.y}-${pad2(dc.m)}-${pad2(dc.d)}`;
+            if (dc.H || dc.M || dc.S) {
+              return `${datePart} ${pad2(dc.H)}:${pad2(dc.M)}:${pad2(dc.S)}`;
+            }
+            return datePart;
+          }
+        }
+      }
+
+      if (typeof cell.w === 'string') {
+        const wTrim = cell.w.trim();
+        if (wTrim !== '' && !/[eE][+-]?\d+/.test(wTrim)) {
+          return wTrim;
+        }
+      }
+      return String(cell.v);
+    }
+
+    if (cell.t === 's') {
+      return String(cell.v ?? '');
+    }
+
+    if (typeof cell.w === 'string' && cell.w !== '') {
+      return cell.w;
+    }
+
+    if (cell.v === null || cell.v === undefined) return '';
+    return String(cell.v);
+  }
+
+  function escapeCsvField(val) {
+    const str = String(val ?? '').replace(/\t+/g, ' ');
+    if (/[",\r\n]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  }
+
+  function worksheetToCleanCsv(ws, XLSX) {
+    if (!ws || !ws['!ref']) return '';
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    const lines = [];
+
+    for (let r = range.s.r; r <= range.e.r; r++) {
+      const rowCells = [];
+      let hasNonEmpty = false;
+      for (let c = range.s.c; c <= range.e.c; c++) {
+        const addr = XLSX.utils.encode_cell({ r, c });
+        const txt = formatExcelCell(ws[addr], XLSX);
+        if (txt.trim() !== '') hasNonEmpty = true;
+        rowCells.push(escapeCsvField(txt));
+      }
+      if (hasNonEmpty) {
+        lines.push(rowCells.join(','));
+      }
+    }
+    return lines.join('\r\n');
+  }
+
+  function scoreWorksheetForFleetCard(ws, XLSX) {
+    if (!ws || !ws['!ref']) return 0;
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    const maxRow = Math.min(range.e.r, range.s.r + 25);
+    const maxCol = Math.min(range.e.c, range.s.c + 40);
+    let score = 0;
+    const keywords = [
+      'วันที่ทำรายการ', 'transaction date', 'ทะเบียนรถ', 'license plate',
+      'จำนวนลิตร', 'liter', 'litre', 'fleet card', 'หมายเลขบัตร', 'odometer', 'เลขกิโลเมตร',
+    ];
+    for (let r = range.s.r; r <= maxRow; r++) {
+      let rowText = '';
+      for (let c = range.s.c; c <= maxCol; c++) {
+        const cell = ws[XLSX.utils.encode_cell({ r, c })];
+        if (cell) rowText += ' ' + formatExcelCell(cell, XLSX).toLowerCase();
+      }
+      keywords.forEach((kw) => {
+        if (rowText.includes(kw)) score++;
+      });
+    }
+    return score;
+  }
+
+  async function parseExcelWorkbook(file) {
+    const XLSX = await ensureSheetJsLoaded();
+    const buf = await file.arrayBuffer();
+    const uint8 = new Uint8Array(buf);
+
+    const isOle2Xls = uint8.length >= 4 && uint8[0] === 0xD0 && uint8[1] === 0xCF && uint8[2] === 0x11 && uint8[3] === 0xE0;
+    const isZipXlsx = uint8.length >= 4 && uint8[0] === 0x50 && uint8[1] === 0x4B && uint8[2] === 0x03 && uint8[3] === 0x04;
+
+    if (isOle2Xls || isZipXlsx) {
+      const wb = XLSX.read(uint8, {
+        type: 'array',
+        raw: false,
+        codepage: 874,
+        cellNF: true,
+        cellText: true,
+      });
+      return { kind: 'workbook', workbook: wb, XLSX };
+    }
+
+    // ไฟล์ .xls จากระบบธนาคาร/พอร์ทัล มักเป็นตาราง HTML หรือ XML หรือข้อความคั่นด้วย Tab/Comma ที่เข้ารหัส Windows-874 หรือ UTF-8
+    const text = decodeBytesWithThaiFallback(uint8);
+    const head = text.slice(0, 4096);
+    if (/<(html|table|!doctype)/i.test(head)) {
+      // ใช้ raw: true สำหรับตาราง HTML เพื่อคงรูปแบบวันที่ DD/MM/YYYY และเลขศูนย์นำหน้าของเลขบัตร/สาขา
+      const wb = XLSX.read(text, {
+        type: 'string',
+        raw: true,
+        cellNF: true,
+        cellText: true,
+      });
+      return { kind: 'workbook', workbook: wb, XLSX };
+    }
+    if (/<(workbook|\?xml)/i.test(head)) {
+      const wb = XLSX.read(text, {
+        type: 'string',
+        raw: false,
+        cellNF: true,
+        cellText: true,
+      });
+      return { kind: 'workbook', workbook: wb, XLSX };
+    }
+
+    return { kind: 'csv', csvText: text, XLSX };
+  }
+
+  function hideSheetSelector() {
+    $('sheetSelectBar')?.classList.add('hidden');
+    if ($('excelSheetSelect')) $('excelSheetSelect').innerHTML = '';
+  }
+
+  function renderSheetSelector(sheetNames, activeSheet) {
+    const bar = $('sheetSelectBar');
+    const sel = $('excelSheetSelect');
+    if (!bar || !sel) return;
+    if (!sheetNames || sheetNames.length <= 1) {
+      hideSheetSelector();
+      return;
+    }
+    sel.innerHTML = sheetNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');
+    sel.value = activeSheet;
+    bar.classList.remove('hidden');
+  }
 
   function setLoading(isLoading) {
     state.busy = isLoading;
@@ -43,6 +273,10 @@
     fd.append('action', action);
     if (state.mode === 'paste') {
       fd.append('pasted_text', state.pastedText);
+    } else if (state.convertedCsv !== null) {
+      const baseName = (state.file?.name || 'import').replace(/\.[^.]+$/, '');
+      const csvBlob = new Blob([state.convertedCsv], { type: 'text/csv;charset=utf-8' });
+      fd.append('csv_file', csvBlob, `${baseName}.csv`);
     } else if (state.file) {
       fd.append('csv_file', state.file);
     }
@@ -75,11 +309,66 @@
     }
   }
 
-  function previewFile(file) {
+  async function previewFile(file) {
     if (!file) return;
+    hideSuccess();
+    showError('');
+
+    if (file.size > MAX_FILE_BYTES) {
+      showError('ไฟล์มีขนาดใหญ่เกิน 15 MB กรุณาแบ่งไฟล์ก่อนนำเข้า');
+      return;
+    }
+
     state.mode = 'file';
     state.file = file;
+    state.workbook = null;
+    state.selectedSheet = '';
+    state.convertedCsv = null;
+    hideSheetSelector();
+
     $('selectedFileLabel').textContent = `ไฟล์ที่เลือก: ${file.name} (${formatNumber(file.size / 1024, 1)} KB)`;
+
+    if (isExcelFile(file)) {
+      setLoading(true);
+      try {
+        const parsed = await parseExcelWorkbook(file);
+        if (parsed.kind === 'csv') {
+          state.convertedCsv = parsed.csvText;
+        } else {
+          const wb = parsed.workbook;
+          const sheetNames = wb.SheetNames || [];
+          if (sheetNames.length === 0) {
+            throw new Error('ไม่พบชีตข้อมูลในไฟล์ Excel');
+          }
+          let bestSheet = sheetNames[0];
+          if (sheetNames.length > 1) {
+            let bestScore = -1;
+            sheetNames.forEach((sn) => {
+              const sc = scoreWorksheetForFleetCard(wb.Sheets[sn], parsed.XLSX);
+              if (sc > bestScore) {
+                bestScore = sc;
+                bestSheet = sn;
+              }
+            });
+          }
+          state.workbook = wb;
+          state.selectedSheet = bestSheet;
+          renderSheetSelector(sheetNames, bestSheet);
+          state.convertedCsv = worksheetToCleanCsv(wb.Sheets[bestSheet], parsed.XLSX);
+          if (!state.convertedCsv.trim()) {
+            throw new Error(`ชีต "${bestSheet}" ไม่มีข้อมูล`);
+          }
+          $('selectedFileLabel').textContent = `ไฟล์ที่เลือก: ${file.name} (${formatNumber(file.size / 1024, 1)} KB) · ชีต: ${bestSheet}`;
+        }
+      } catch (err) {
+        setLoading(false);
+        $('previewSection').classList.add('hidden');
+        showError(`ไม่สามารถอ่านไฟล์ Excel ได้: ${err.message}`);
+        return;
+      }
+      setLoading(false);
+    }
+
     runPreview();
   }
 
@@ -263,9 +552,13 @@
       if ($('excelPasteArea')) $('excelPasteArea').value = '';
       if ($('pasteLineInfo')) $('pasteLineInfo').textContent = 'ยังไม่ได้วางข้อมูล';
       state.file = null;
+      state.workbook = null;
+      state.selectedSheet = '';
+      state.convertedCsv = null;
       state.pastedText = '';
       state.preview = null;
-      $('selectedFileLabel').textContent = 'รองรับไฟล์ .csv ขนาดไม่เกิน 15 MB (ต้องมีอย่างน้อยคอลัมน์ "วันที่ทำรายการ" และ "ทะเบียนรถ")';
+      hideSheetSelector();
+      $('selectedFileLabel').textContent = FILE_HINT_TEXT;
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
       showError(`นำเข้าข้อมูลไม่สำเร็จ: ${err.message}`);
@@ -303,7 +596,7 @@
     });
 
     if ($('dateRangeLabel')) $('dateRangeLabel').textContent = 'ตารางปลายทาง: ser_fleet_card';
-    if ($('updatedAtLabel')) $('updatedAtLabel').textContent = 'รองรับไฟล์ CSV & ก็อปปี้วางจาก Excel';
+    if ($('updatedAtLabel')) $('updatedAtLabel').textContent = 'รองรับไฟล์ .xls, .xlsx, .csv & ก็อปปี้วางจาก Excel';
 
     // Mode tabs (CSV File vs Copy-Paste from Excel)
     document.querySelectorAll('.import-mode-tab').forEach((btn) => {
@@ -324,6 +617,22 @@
     fileInput.addEventListener('change', (e) => {
       const f = e.target.files?.[0];
       if (f) previewFile(f);
+    });
+
+    $('excelSheetSelect')?.addEventListener('change', async (e) => {
+      const sheetName = e.target.value;
+      if (!state.workbook || !sheetName || !state.workbook.Sheets?.[sheetName]) return;
+      try {
+        const XLSX = await ensureSheetJsLoaded();
+        state.selectedSheet = sheetName;
+        state.convertedCsv = worksheetToCleanCsv(state.workbook.Sheets[sheetName], XLSX);
+        if (state.file) {
+          $('selectedFileLabel').textContent = `ไฟล์ที่เลือก: ${state.file.name} (${formatNumber(state.file.size / 1024, 1)} KB) · ชีต: ${sheetName}`;
+        }
+        runPreview();
+      } catch (err) {
+        showError(`ไม่สามารถอ่านชีต "${sheetName}" ได้: ${err.message}`);
+      }
     });
 
     dropZone.addEventListener('dragover', (e) => {
@@ -390,13 +699,17 @@
     });
     $('resetImportBtn').addEventListener('click', () => {
       state.file = null;
+      state.workbook = null;
+      state.selectedSheet = '';
+      state.convertedCsv = null;
       state.pastedText = '';
       state.preview = null;
       fileInput.value = '';
       if (pasteArea) pasteArea.value = '';
+      hideSheetSelector();
       updatePasteLineInfo();
       $('previewSection').classList.add('hidden');
-      $('selectedFileLabel').textContent = 'รองรับไฟล์ .csv ขนาดไม่เกิน 15 MB (ต้องมีอย่างน้อยคอลัมน์ "วันที่ทำรายการ" และ "ทะเบียนรถ")';
+      $('selectedFileLabel').textContent = FILE_HINT_TEXT;
       showError('');
     });
   });

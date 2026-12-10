@@ -18,6 +18,7 @@ header('Content-Type: application/json; charset=utf-8');
 require_once dirname(__DIR__) . '/DatabaseClient.php';
 require_once dirname(__DIR__) . '/includes/cache.php';
 require_once dirname(__DIR__) . '/includes/distance_overrides.php';
+require_once dirname(__DIR__) . '/includes/vehicle_meta_overrides.php';
 
 function cleanStr($value): string
 {
@@ -404,7 +405,7 @@ try {
     $cacheSuffix = $range === 'custom'
         ? ($rawStartParam . '|' . $rawEndParam)
         : ($range === 'month' ? $rawMonthParam : '');
-    $cacheKey = 'fuel_v10|' . $range . '|' . $cacheSuffix;
+    $cacheKey = 'fuel_v11|' . $range . '|' . $cacheSuffix;
     if (!$forceRefresh) {
         $cached = FuelCache::get($cacheKey, 180);
         if ($cached !== null) {
@@ -423,6 +424,7 @@ try {
 
     $db = DatabaseClient::fromConfig(dirname(__DIR__) . '/config.php');
     $distanceOverrides = DistanceOverrideStore::loadAll($db);
+    $vehicleMetaOverrides = VehicleMetaStore::loadAll($db);
 
     $txnDateCol = DatabaseClient::col('วันที่ทำรายการ');
     $latestRow = $db->select('ser_fleet_card', [
@@ -1852,10 +1854,15 @@ try {
             $mainFuel = (string)array_key_first($v['fuel_types']);
         }
 
+        $vAge = (string)($vehicleMetaOverrides[$v['plate_key']]['vehicle_age'] ?? '');
+        $vAgeSort = VehicleMetaStore::parseAgeSortValue($vAge);
+
         $vehiclesOut[] = [
             'car_id' => $v['car_id'],
             'plate' => $v['plate'],
             'plate_key' => $v['plate_key'],
+            'vehicle_age' => $vAge,
+            'vehicle_age_sort' => $vAgeSort,
             'card_no' => $v['card_no'],
             'branch' => $v['branch'],
             'driver' => $v['driver'],
@@ -1931,10 +1938,15 @@ try {
         $costPerPlan = $vm['completed_plans'] > 0 ? round($vm['amount'] / $vm['completed_plans'], 2) : null;
         $kmPerPlan = ($vm['valid_km'] > 0 && $vm['completed_plans'] > 0) ? round($vm['valid_km'] / $vm['completed_plans'], 2) : null;
 
+        $vmAge = (string)($vehicleMetaOverrides[$vm['plate_key']]['vehicle_age'] ?? '');
+        $vmAgeSort = VehicleMetaStore::parseAgeSortValue($vmAge);
+
         $vehicleMonthlyOut[] = [
             'car_id' => $vm['car_id'],
             'plate' => $vm['plate'],
             'plate_key' => $vm['plate_key'],
+            'vehicle_age' => $vmAge,
+            'vehicle_age_sort' => $vmAgeSort,
             'branch' => $vm['branch'],
             'driver' => $vm['driver'],
             'month' => $vm['month'],
@@ -2674,6 +2686,7 @@ try {
             'single_month_key' => $singleFullMonthKey,
             'custom_period_key' => $customRangePeriodKey,
             'distance_storage' => DistanceOverrideStore::getStorageMode(),
+            'vehicle_meta_storage' => VehicleMetaStore::getStorageMode(),
             'updated_at' => date('Y-m-d H:i:s'),
         ],
         'summary' => [

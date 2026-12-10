@@ -189,7 +189,6 @@
           </td>
           <td>
             <div class="cell-primary">${escapeHtml(r.plate)} <span class="tag-chip ml-1">${escapeHtml(r.branch)}</span></div>
-            <div class="cell-sub">${escapeHtml(r.driver)}</div>
           </td>
           <td>
             <div class="cell-primary truncate max-w-[240px]">${escapeHtml(r.station)}</div>

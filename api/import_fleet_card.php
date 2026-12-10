@@ -74,6 +74,18 @@ function parseFlexibleDate(string $raw): string
     if ($s === '' || $s === '-') {
         return '';
     }
+
+    // รองรับเลข Excel serial date (เช่น 46323 หรือ 46323.5) กรณีเซลล์ไม่มี format วันที่
+    if (is_numeric($s)) {
+        $num = (float)$s;
+        if ($num >= 30000 && $num <= 75000) {
+            $unixDays = (int)floor($num) - 25569;
+            $ts = $unixDays * 86400;
+            $dt = (new DateTimeImmutable('@' . $ts))->setTimezone(new DateTimeZone('UTC'));
+            return $dt->format('Y-m-d');
+        }
+    }
+
     // ตัดเวลาออกถ้าติดมาด้วย เช่น 2026-10-28 12:33:49 หรือ 28/10/2026 12:33
     $datePart = preg_split('/[\sT]+/', $s)[0] ?? $s;
 
@@ -83,7 +95,9 @@ function parseFlexibleDate(string $raw): string
         if ($y > 2400) {
             $y -= 543;
         }
-        return sprintf('%04d-%02d-%02d', $y, (int)$m[2], (int)$m[3]);
+        if (checkdate((int)$m[2], (int)$m[3], $y)) {
+            return sprintf('%04d-%02d-%02d', $y, (int)$m[2], (int)$m[3]);
+        }
     }
 
     // DD/MM/YYYY หรือ DD-MM-YYYY (รองรับ พ.ศ. เช่น 28/10/2569)
@@ -101,6 +115,28 @@ function parseFlexibleDate(string $raw): string
         }
     }
 
+    // รูปแบบเดือนภาษาอังกฤษจาก Excel เช่น 28-Oct-2026, 28 Oct 26, Oct 28, 2026
+    $engMonths = [
+        'jan' => 1, 'feb' => 2, 'mar' => 3, 'apr' => 4, 'may' => 5, 'jun' => 6,
+        'jul' => 7, 'aug' => 8, 'sep' => 9, 'oct' => 10, 'nov' => 11, 'dec' => 12,
+    ];
+    if (preg_match('/^(\d{1,2})[\s\-\/]([a-zA-Z]{3,9})[\s\-\/](\d{2,4})/', $s, $m)) {
+        $monKey = strtolower(substr($m[2], 0, 3));
+        if (isset($engMonths[$monKey])) {
+            $d = (int)$m[1];
+            $mo = $engMonths[$monKey];
+            $y = (int)$m[3];
+            if ($y < 100) {
+                $y += 2000;
+            } elseif ($y > 2400) {
+                $y -= 543;
+            }
+            if (checkdate($mo, $d, $y)) {
+                return sprintf('%04d-%02d-%02d', $y, $mo, $d);
+            }
+        }
+    }
+
     return '';
 }
 
@@ -110,8 +146,28 @@ function parseFlexibleTime(string $raw): string
     if ($s === '' || $s === '-') {
         return '';
     }
-    if (preg_match('/(\d{1,2}):(\d{2})(?::(\d{2}))?/', $s, $m)) {
-        return sprintf('%02d:%02d:%02d', (int)$m[1], (int)$m[2], isset($m[3]) ? (int)$m[3] : 0);
+    // รองรับเลข Excel time serial (0.0 ถึง < 1.0 เช่น 0.4375 = 10:30:00)
+    if (is_numeric($s)) {
+        $num = (float)$s;
+        if ($num >= 0.0 && $num < 1.0) {
+            $totalSec = (int)round($num * 86400);
+            $h = intdiv($totalSec, 3600) % 24;
+            $mi = intdiv($totalSec % 3600, 60);
+            $sec = $totalSec % 60;
+            return sprintf('%02d:%02d:%02d', $h, $mi, $sec);
+        }
+    }
+    if (preg_match('/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?/i', $s, $m)) {
+        $h = (int)$m[1];
+        $mi = (int)$m[2];
+        $sec = isset($m[3]) && $m[3] !== '' ? (int)$m[3] : 0;
+        $ampm = strtoupper((string)($m[4] ?? ''));
+        if ($ampm === 'PM' && $h < 12) {
+            $h += 12;
+        } elseif ($ampm === 'AM' && $h === 12) {
+            $h = 0;
+        }
+        return sprintf('%02d:%02d:%02d', $h, $mi, $sec);
     }
     return $s;
 }
@@ -125,19 +181,40 @@ function parseFlexibleFloat(string $raw): float
     return is_numeric($s) ? round((float)$s, 3) : 0.0;
 }
 
-function makeRowSignature(array $row): string
+/**
+ * สร้างลายเซ็นรายการเติมน้ำมันสำหรับตรวจซ้ำแบบมาตรฐาน (รองรับรูปแบบเวลา/เลขใบกำกับ/ทะเบียนรถที่ต่างกันเล็กน้อย)
+ * คืนค่าหลายคีย์เพื่อตรวจจับได้ทั้งกรณีมี/ไม่มีเลขใบกำกับภาษี
+ *
+ * @return array<int, string>
+ */
+function makeRowSignatures(array $row): array
 {
     $date = substr(trim((string)($row['วันที่ทำรายการ'] ?? '')), 0, 10);
-    $time = substr(trim((string)($row['เวลาที่ทำรายการ'] ?? '')), 0, 8);
-    $plate = mb_strtolower(preg_replace('/[\s\-]+/u', '', trim((string)($row['ทะเบียนรถ'] ?? ''))) ?? '', 'UTF-8');
-    $inv = trim((string)($row['เลขที่ใบกำกับภาษี'] ?? ''));
+    $timeNorm = parseFlexibleTime((string)($row['เวลาที่ทำรายการ'] ?? ''));
+    $timeMin = strlen($timeNorm) >= 5 ? substr($timeNorm, 0, 5) : $timeNorm;
+    $plate = mb_strtolower(preg_replace('/[\s\-_]+/u', '', trim((string)($row['ทะเบียนรถ'] ?? ''))) ?? '', 'UTF-8');
+
+    $invRaw = preg_replace('/[\s\-]+/u', '', trim((string)($row['เลขที่ใบกำกับภาษี'] ?? ''))) ?? '';
+    if ($invRaw !== '' && $invRaw !== '-' && ctype_digit($invRaw)) {
+        $invNorm = ltrim($invRaw, '0');
+        $invNorm = $invNorm !== '' ? $invNorm : '0';
+    } else {
+        $invNorm = ($invRaw === '-' ? '' : mb_strtolower($invRaw, 'UTF-8'));
+    }
+
     $amt = number_format((float)($row['จำนวนเงินรวมภาษีมูลค่'] ?? 0), 2, '.', '');
     $lit = number_format((float)($row['จำนวนลิตร'] ?? 0), 2, '.', '');
 
-    if ($inv !== '') {
-        return "{$date}|{$time}|{$plate}|{$inv}|{$amt}";
+    $sigs = [];
+    if ($invNorm !== '') {
+        $sigs[] = "inv|{$date}|{$plate}|{$invNorm}|{$amt}";
     }
-    return "{$date}|{$time}|{$plate}|{$amt}|{$lit}";
+    if ($timeMin !== '') {
+        $sigs[] = "dtl|{$date}|{$timeMin}|{$plate}|{$amt}|{$lit}";
+    } else {
+        $sigs[] = "dal|{$date}|{$plate}|{$amt}|{$lit}";
+    }
+    return $sigs;
 }
 
 function ensureUtf8(string $content): string
@@ -161,23 +238,19 @@ function ensureUtf8(string $content): string
 
 function detectDelimiter(string $sample): string
 {
-    // หากคัดลอกมาจาก Excel / Google Sheets จะคั่นด้วย Tab (\t) เสมอ (ตรวจจาก 4,000 ตัวอักษรแรกเพื่อรองรับหัวตาราง 2 บรรทัด)
+    // ตรวจสอบตัวคั่นจาก 4,000 ตัวอักษรแรก (รองรับไฟล์ที่มีหัวรายงานหลายบรรทัดด้านบน และป้องกัน Tab หลงในเซลล์)
     $head = substr($sample, 0, 4000);
-    if (strpos($head, "\t") !== false) {
+    $tabCount = substr_count($head, "\t");
+    $commaCount = substr_count($head, ',');
+    $semiCount = substr_count($head, ';');
+
+    if ($tabCount >= 2 && $tabCount >= $commaCount && $tabCount >= $semiCount) {
         return "\t";
     }
-    $firstLine = strtok($head, "\n") ?: $head;
-    $candidates = [',', ';'];
-    $best = ',';
-    $bestCount = 0;
-    foreach ($candidates as $delim) {
-        $cnt = substr_count($firstLine, $delim);
-        if ($cnt > $bestCount) {
-            $bestCount = $cnt;
-            $best = $delim;
-        }
+    if ($semiCount > $commaCount && $semiCount >= 2) {
+        return ';';
     }
-    return $best;
+    return ',';
 }
 
 /**
@@ -217,7 +290,51 @@ function matchHeaderToDbCol(string $rawHeader, array $aliasToDb): ?string
 }
 
 /**
- * อ่านและแปลงไฟล์ CSV / ข้อมูลที่วางจาก Excel เป็นรายการที่พร้อมสำหรับ ser_fleet_card
+ * แปลงตาราง HTML (เช่นไฟล์ .xls ที่ส่งออกจากระบบธนาคาร) เป็นรายการแถว 2 มิติ
+ *
+ * @return array<int, array<int, string>>
+ */
+function parseHtmlTableRows(string $htmlUtf8): array
+{
+    if (!class_exists('DOMDocument')) {
+        return [];
+    }
+    $prevUseErrors = libxml_use_internal_errors(true);
+    $dom = new DOMDocument('1.0', 'UTF-8');
+    $dom->loadHTML('<?xml encoding="utf-8" ?>' . $htmlUtf8, LIBXML_NOWARNING | LIBXML_NOERROR);
+    libxml_clear_errors();
+    libxml_use_internal_errors($prevUseErrors);
+
+    $rows = [];
+    foreach ($dom->getElementsByTagName('tr') as $tr) {
+        $cells = [];
+        foreach ($tr->childNodes as $child) {
+            if ($child->nodeType !== XML_ELEMENT_NODE) {
+                continue;
+            }
+            $tag = strtolower($child->nodeName);
+            if ($tag !== 'td' && $tag !== 'th') {
+                continue;
+            }
+            $txt = trim(preg_replace('/[ \t]+/u', ' ', (string)$child->textContent) ?? (string)$child->textContent);
+            $cells[] = $txt;
+            $colspan = 1;
+            if ($child instanceof DOMElement && $child->hasAttribute('colspan')) {
+                $colspan = max(1, (int)$child->getAttribute('colspan'));
+            }
+            for ($k = 1; $k < $colspan && $k < 30; $k++) {
+                $cells[] = '';
+            }
+        }
+        if ($cells !== []) {
+            $rows[] = $cells;
+        }
+    }
+    return $rows;
+}
+
+/**
+ * อ่านและแปลงไฟล์ CSV / Excel / ข้อมูลที่วางจาก Excel เป็นรายการที่พร้อมสำหรับ ser_fleet_card
  *
  * @return array{
  *   headers_raw: array<int, string>,
@@ -240,20 +357,27 @@ function parseFleetCsv(string $rawContent): array
         throw new InvalidArgumentException('ข้อมูลว่างเปล่า ไม่มีรายการ');
     }
 
-    $delimiter = detectDelimiter($utf8);
-
-    $fp = fopen('php://temp', 'r+');
-    if ($fp === false) {
-        throw new RuntimeException('ไม่สามารถเปิดหน่วยความจำชั่วคราวสำหรับอ่านข้อมูลได้');
-    }
-    fwrite($fp, $utf8);
-    rewind($fp);
-
-    // ใช้ escape = '' ตามมาตรฐาน RFC 4180 เพื่อให้ fgetcsv อ่านเซลล์ที่มีขึ้นบรรทัดใหม่ใน "..." ได้สมบูรณ์
-    $rawHeaders = fgetcsv($fp, 0, $delimiter, '"', '');
-    if (!is_array($rawHeaders) || count($rawHeaders) === 0) {
+    $allRows = [];
+    $headSample = substr($utf8, 0, 8192);
+    if (preg_match('/<table[\s>]/i', $headSample) === 1) {
+        $allRows = parseHtmlTableRows($utf8);
+    } else {
+        $delimiter = detectDelimiter($utf8);
+        $fp = fopen('php://temp', 'r+');
+        if ($fp === false) {
+            throw new RuntimeException('ไม่สามารถเปิดหน่วยความจำชั่วคราวสำหรับอ่านข้อมูลได้');
+        }
+        fwrite($fp, $utf8);
+        rewind($fp);
+        // ใช้ escape = '' ตามมาตรฐาน RFC 4180 เพื่อให้ fgetcsv อ่านเซลล์ที่มีขึ้นบรรทัดใหม่ใน "..." ได้สมบูรณ์
+        while (($csvRow = fgetcsv($fp, 0, $delimiter, '"', '')) !== false) {
+            $allRows[] = $csvRow;
+        }
         fclose($fp);
-        throw new InvalidArgumentException('ไม่สามารถอ่านหัวตาราง (Header) ได้');
+    }
+
+    if (count($allRows) === 0) {
+        throw new InvalidArgumentException('ไม่สามารถอ่านข้อมูลตารางได้');
     }
 
     $schema = getFleetCardSchema();
@@ -264,27 +388,80 @@ function parseFleetCsv(string $rawContent): array
         }
     }
 
+    // ค้นหาแถวหัวตารางจริงภายใน 35 แถวแรก (รองรับไฟล์ .xls/.csv จากธนาคารที่มีหัวรายงาน/แถวว่างด้านบน)
+    $headerRowIdx = -1;
     $colIndexToDb = [];
     $matchedCols = [];
     $unmatchedCols = [];
-    foreach ($rawHeaders as $i => $h) {
-        $cleanH = cleanCellValue((string)$h);
-        if ($cleanH === '') {
-            continue;
+    $rawHeaders = [];
+
+    $scanLimit = min(count($allRows), 35);
+    for ($rIdx = 0; $rIdx < $scanLimit; $rIdx++) {
+        $candidateRow = $allRows[$rIdx];
+        $candMap = [];
+        $candMatched = [];
+        $candUnmatched = [];
+        foreach ($candidateRow as $i => $h) {
+            $cleanH = cleanCellValue((string)$h);
+            if ($cleanH === '') {
+                continue;
+            }
+            $dbCol = matchHeaderToDbCol($cleanH, $aliasToDb);
+            if ($dbCol !== null) {
+                $candMap[$i] = $dbCol;
+                $candMatched[] = $dbCol;
+            } else {
+                $candUnmatched[] = preg_replace('/\s+/u', ' ', $cleanH) ?? $cleanH;
+            }
         }
-        $dbCol = matchHeaderToDbCol($cleanH, $aliasToDb);
-        if ($dbCol !== null) {
-            $colIndexToDb[$i] = $dbCol;
-            $matchedCols[] = $dbCol;
-        } else {
-            $unmatchedCols[] = preg_replace('/\s+/u', ' ', $cleanH) ?? $cleanH;
+        $candUnique = array_values(array_unique($candMatched));
+        if (in_array('วันที่ทำรายการ', $candUnique, true) && in_array('ทะเบียนรถ', $candUnique, true)) {
+            $headerRowIdx = $rIdx;
+            $colIndexToDb = $candMap;
+            $matchedCols = $candUnique;
+            $unmatchedCols = $candUnmatched;
+            $rawHeaders = $candidateRow;
+            break;
         }
     }
 
-    $matchedCols = array_values(array_unique($matchedCols));
-    if (!in_array('วันที่ทำรายการ', $matchedCols, true) || !in_array('ทะเบียนรถ', $matchedCols, true)) {
-        fclose($fp);
+    if ($headerRowIdx === -1) {
         throw new InvalidArgumentException('ไม่พบคอลัมน์จำเป็น (ต้องมีอย่างน้อย "วันที่ทำรายการ / Transaction Date" และ "ทะเบียนรถ / License Plate Number")');
+    }
+
+    // ตรวจสอบกรณีหัวตาราง 2 แถวซ้อนกัน (เช่น แถวแรกเป็นภาษาอังกฤษ แถวถัดมาเป็นภาษาไทย)
+    $dataStartIdx = $headerRowIdx + 1;
+    if (isset($allRows[$dataStartIdx])) {
+        $nextRow = $allRows[$dataStartIdx];
+        $dateColIdx = array_search('วันที่ทำรายการ', $colIndexToDb, true);
+        $nextDateVal = ($dateColIdx !== false && isset($nextRow[$dateColIdx]))
+            ? parseFlexibleDate((string)$nextRow[$dateColIdx])
+            : '';
+        if ($nextDateVal === '') {
+            $subHeaderMatches = 0;
+            foreach ($nextRow as $cell) {
+                $cleanC = cleanCellValue((string)$cell);
+                if ($cleanC !== '' && matchHeaderToDbCol($cleanC, $aliasToDb) !== null) {
+                    $subHeaderMatches++;
+                }
+            }
+            if ($subHeaderMatches >= 2) {
+                // เติมคอลัมน์ที่ยังจับคู่ไม่ได้จากหัวตารางแถวที่ 2 แล้วข้ามแถวนี้
+                foreach ($nextRow as $i => $cell) {
+                    if (!isset($colIndexToDb[$i])) {
+                        $cleanC = cleanCellValue((string)$cell);
+                        if ($cleanC !== '') {
+                            $dbCol = matchHeaderToDbCol($cleanC, $aliasToDb);
+                            if ($dbCol !== null && !in_array($dbCol, $matchedCols, true)) {
+                                $colIndexToDb[$i] = $dbCol;
+                                $matchedCols[] = $dbCol;
+                            }
+                        }
+                    }
+                }
+                $dataStartIdx++;
+            }
+        }
     }
 
     $parsedRows = [];
@@ -293,10 +470,10 @@ function parseFleetCsv(string $rawContent): array
     $maxDate = '';
     $totalAmount = 0.0;
     $totalLiters = 0.0;
-    $rowNo = 1;
 
-    while (($csvRow = fgetcsv($fp, 0, $delimiter, '"', '')) !== false) {
-        $rowNo++;
+    for ($rIdx = $dataStartIdx; $rIdx < count($allRows); $rIdx++) {
+        $csvRow = $allRows[$rIdx];
+        $rowNo = $rIdx + 1;
         $nonEmpty = false;
         foreach ($csvRow as $cell) {
             if (trim((string)$cell) !== '') {
@@ -334,6 +511,19 @@ function parseFleetCsv(string $rawContent): array
         $txnDate = (string)($record['วันที่ทำรายการ'] ?? '');
         $plate = (string)($record['ทะเบียนรถ'] ?? '');
 
+        // ข้ามแถวสรุปยอดท้ายตารางในไฟล์ Excel (เช่น Total / Grand Total / รวมทั้งหมด) ที่ไม่มีทั้งวันที่และทะเบียนรถ
+        if ($txnDate === '' && $plate === '') {
+            $rowJoined = mb_strtolower(implode(' ', array_map('cleanCellValue', array_slice($csvRow, 0, 6))), 'UTF-8');
+            if (
+                strpos($rowJoined, 'total') !== false ||
+                strpos($rowJoined, 'รวม') !== false ||
+                strpos($rowJoined, 'หมายเหตุ') !== false ||
+                strpos($rowJoined, 'remark') !== false
+            ) {
+                continue;
+            }
+        }
+
         if ($txnDate === '') {
             $invalidRows[] = ['line' => $rowNo, 'reason' => 'รูปแบบ "วันที่ทำรายการ" ไม่ถูกต้องหรือว่าง'];
             continue;
@@ -367,8 +557,6 @@ function parseFleetCsv(string $rawContent): array
         $totalLiters += (float)($record['จำนวนลิตร'] ?? 0);
         $parsedRows[] = $record;
     }
-
-    fclose($fp);
 
     return [
         'headers_raw' => array_map('cleanCellValue', $rawHeaders),
@@ -472,7 +660,9 @@ try {
             ],
         ], 1000, 15);
         foreach ($existingRows as $er) {
-            $existingSignatures[makeRowSignature($er)] = true;
+            foreach (makeRowSignatures($er) as $sig) {
+                $existingSignatures[$sig] = true;
+            }
         }
     }
 
@@ -485,12 +675,22 @@ try {
 
     foreach ($parsed['rows'] as $row) {
         $rowNum++;
-        $sig = makeRowSignature($row);
-        $inDb = isset($existingSignatures[$sig]);
-        $inFile = isset($seenInFile[$sig]);
+        $sigs = makeRowSignatures($row);
+        $inDb = false;
+        $inFile = false;
+        foreach ($sigs as $sig) {
+            if (isset($existingSignatures[$sig])) {
+                $inDb = true;
+            }
+            if (isset($seenInFile[$sig])) {
+                $inFile = true;
+            }
+        }
         $isDup = $inDb || $inFile;
         $dupSource = $inDb ? 'db' : ($inFile ? 'file' : '');
-        $seenInFile[$sig] = true;
+        foreach ($sigs as $sig) {
+            $seenInFile[$sig] = true;
+        }
 
         $summaryRow = [
             'row_no' => $rowNum,

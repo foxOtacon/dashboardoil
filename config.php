@@ -56,5 +56,6 @@ return [
     'api_key' => (string)(getenv('API_KEY') ?: 'sb_publishable_6_SV9CIlanRCWNb8tCv2GA_VE9gfRG4'),
     'use_post_override' => filter_var(getenv('API_USE_POST_OVERRIDE') ?: 'false', FILTER_VALIDATE_BOOLEAN),
     'distance_override_table' => trim((string)(getenv('DISTANCE_OVERRIDE_TABLE') ?: '')),
+    'vehicle_meta_table' => trim((string)(getenv('VEHICLE_META_TABLE') ?: '')),
     'timeout' => 30,
 ];

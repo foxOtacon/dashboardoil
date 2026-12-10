@@ -500,6 +500,16 @@ tr:hover .dist-edit-icon,
 .dist-inline-input:disabled {
   opacity: 0.6;
 }
+.age-inline-input {
+  width: 92px;
+  text-align: left;
+  font-weight: 500;
+}
+.age-display-btn {
+  justify-content: flex-start;
+  margin: -3px -7px;
+  white-space: nowrap;
+}
 .dist-inline-btn {
   width: 26px;
   height: 26px;
@@ -574,5 +584,64 @@ tr:hover .dist-edit-icon,
     left: 16px;
     right: 16px;
     max-width: none;
+  }
+}
+
+/* Print / Save PDF Report Styles */
+.print-only {
+  display: none;
+}
+@media print {
+  @page {
+    size: landscape;
+    margin: 10mm;
+  }
+  body {
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  #sidebar,
+  #sidebarBackdrop,
+  header,
+  .mobile-bottom-nav,
+  #detailModal,
+  .fuel-toast,
+  .no-print,
+  .dist-edit-icon,
+  .sort-ind {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .lg\:pl-64 {
+    padding-left: 0 !important;
+  }
+  main {
+    max-width: none !important;
+    padding: 0 !important;
+  }
+  #vehReportSection {
+    border: none !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+  }
+  #vehReportSection .overflow-x-auto {
+    overflow: visible !important;
+  }
+  table.data-table {
+    font-size: 11px !important;
+  }
+  table.data-table thead th,
+  table.data-table tbody td,
+  table.data-table tfoot td {
+    padding: 6px 8px !important;
+  }
+  .dist-display-btn {
+    border: none !important;
+    background: transparent !important;
+    padding: 0 !important;
+    margin: 0 !important;
   }
 }

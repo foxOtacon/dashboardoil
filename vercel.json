@@ -13,6 +13,7 @@
     { "source": "/vehicles.php", "destination": "/api/router.php?page=vehicles" },
     { "source": "/persons.php", "destination": "/api/router.php?page=persons" },
     { "source": "/transactions.php", "destination": "/api/router.php?page=transactions" },
-    { "source": "/import.php", "destination": "/api/router.php?page=import" }
+    { "source": "/import.php", "destination": "/api/router.php?page=import" },
+    { "source": "/duplicates.php", "destination": "/api/router.php?page=duplicates" }
   ]
 }

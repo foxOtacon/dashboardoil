@@ -13,7 +13,7 @@ renderLayoutStart([
 ?>
 
 <!-- Vehicle KPI Cards -->
-<section class="grid grid-cols-2 xl:grid-cols-4 gap-3.5 sm:gap-4" aria-label="ตัวชี้วัดรายคัน">
+<section class="no-print grid grid-cols-2 xl:grid-cols-4 gap-3.5 sm:gap-4" aria-label="ตัวชี้วัดรายคัน">
   <article class="bg-white rounded-2xl border border-slate-200/80 p-4 sm:p-5 shadow-xs flex flex-col gap-2">
     <span class="text-xs sm:text-sm font-medium text-slate-500">จำนวนรถที่ใช้น้ำมัน</span>
     <span id="vKpiCount" class="text-2xl sm:text-3xl font-bold text-slate-900 tabular-nums">-</span>
@@ -40,7 +40,7 @@ renderLayoutStart([
 </section>
 
 <!-- Analytical Charts -->
-<section class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+<section class="no-print grid grid-cols-1 lg:grid-cols-2 gap-5">
   <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs flex flex-col">
     <div class="px-5 pt-5 pb-3">
       <h2 class="text-base font-semibold text-slate-900">เปรียบเทียบยอดใช้จ่ายสูงสุดต่อเดือน vs วงเงินบัตร</h2>
@@ -67,7 +67,7 @@ renderLayoutStart([
 </section>
 
 <!-- Vehicle Trend Line Chart -->
-<section class="bg-white rounded-2xl border border-slate-200/80 shadow-xs flex flex-col" aria-label="กราฟเส้นแนวโน้มการใช้น้ำมันรายคัน">
+<section class="no-print bg-white rounded-2xl border border-slate-200/80 shadow-xs flex flex-col" aria-label="กราฟเส้นแนวโน้มการใช้น้ำมันรายคัน">
   <div class="px-5 pt-5 pb-3 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
     <div class="min-w-0">
       <h2 class="text-base font-semibold text-slate-900">กราฟเส้นแนวโน้มการใช้น้ำมัน & อัตราสิ้นเปลืองรายคัน</h2>
@@ -100,23 +100,36 @@ renderLayoutStart([
 </section>
 
 <!-- Multi-View Report Section (Summary / Monthly / Pivot) -->
-<section class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
-  <div class="px-5 pt-5 pb-4 flex items-center justify-between gap-3 flex-wrap">
+<section id="vehReportSection" class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
+  <!-- Print-only Report Banner -->
+  <div class="print-only px-5 pt-4 pb-2 border-b border-slate-200">
+    <div class="text-lg font-bold text-slate-900">รายงานสรุปการใช้น้ำมัน & อัตราสิ้นเปลือง (Fleet Fuel Analytics · Bug Solutions)</div>
+    <div id="vehPrintMeta" class="text-xs text-slate-600 mt-0.5"></div>
+  </div>
+  <div class="no-print px-5 pt-5 pb-4 flex items-center justify-between gap-3 flex-wrap">
     <div>
       <h2 class="text-base font-semibold text-slate-900">รายงานสรุปการใช้น้ำมัน & อัตราสิ้นเปลือง</h2>
-      <p class="text-xs text-slate-500 mt-0.5">สลับดูตารางสรุปรายคัน, ตารางรายเดือนแต่ละคัน หรือตาราง Pivot · คลิกที่ช่อง <span class="font-semibold text-brand-700">ระยะทาง (กม.)</span> เพื่อแก้ไขกรอกเองได้</p>
+      <p class="text-xs text-slate-500 mt-0.5">สลับดูตารางสรุปรายคัน, ตารางรายเดือนแต่ละคัน หรือตาราง Pivot · คลิกที่ช่อง <span class="font-semibold text-brand-700">อายุรถ</span> หรือ <span class="font-semibold text-brand-700">ระยะทาง (กม.)</span> เพื่อแก้ไขกรอกเองได้</p>
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex items-center gap-2 flex-wrap no-print">
       <span id="vehCountBadge" class="tag-chip">แสดง 0 รายการ</span>
-      <button id="exportVehCsvBtn" type="button" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer">
+      <button id="exportVehExcelBtn" type="button" title="ส่งออกเป็นไฟล์ Excel (.xls) พร้อมตารางสี Heatmap" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-600 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg>
+        ส่งออก Excel
+      </button>
+      <button id="exportVehCsvBtn" type="button" title="ส่งออกเป็นไฟล์ CSV (UTF-8)" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors cursor-pointer">
         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         ส่งออก CSV
+      </button>
+      <button id="printVehReportBtn" type="button" title="พิมพ์รายงานหรือบันทึกเป็น PDF" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors cursor-pointer">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+        พิมพ์ / PDF
       </button>
     </div>
   </div>
 
   <!-- Report Mode Tabs -->
-  <div class="px-4 sm:px-5 pb-4 flex items-center gap-2 overflow-x-auto no-scrollbar" role="tablist">
+  <div class="no-print px-4 sm:px-5 pb-4 flex items-center gap-2 overflow-x-auto no-scrollbar" role="tablist">
     <button type="button" class="table-tab veh-view-tab active" data-view="summary">
       <span class="table-tab-dot" style="--tab-color:#0d6b57"></span>
       <span>สรุปรายคัน (Heatmap)</span>
@@ -132,7 +145,7 @@ renderLayoutStart([
   </div>
 
   <!-- Filters for Summary & Monthly Views -->
-  <div id="vehFilterBar" class="px-4 sm:px-5 pb-4 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5">
+  <div id="vehFilterBar" class="no-print px-4 sm:px-5 pb-4 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5">
     <div class="relative flex-1 min-w-0 sm:min-w-[200px]">
       <svg class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       <input id="vehSearchInput" type="search" placeholder="ค้นหา CAR ID, ทะเบียนรถ, พนักงานบริการ, เลขบัตร..." class="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm transition-all">
@@ -179,6 +192,7 @@ renderLayoutStart([
         <option value="cost_per_plan">เรียงตาม: ค่าเฉลี่ย/JOB</option>
         <option value="plans">เรียงตาม: จำนวนงาน</option>
         <option value="valid_km">เรียงตาม: ระยะทาง (กม.)</option>
+        <option value="vehicle_age_sort">เรียงตาม: อายุรถ</option>
         <option value="limit_pct">เรียงตาม: % วงเงินบัตร</option>
       </select>
 
@@ -196,6 +210,7 @@ renderLayoutStart([
         <tr>
           <th>CAR ID</th>
           <th>ทะเบียนรถยนต์</th>
+          <th class="sortable-th" data-sort="vehicle_age_sort">อายุรถ<span class="sort-ind">⇅</span></th>
           <th class="text-right sortable-th" data-sort="monthly_limit">วงเงินบัตร/เดือน<span class="sort-ind">⇅</span></th>
           <th class="text-right sortable-th" data-sort="plans">จำนวนงาน<span class="sort-ind">⇅</span></th>
           <th class="text-right sortable-th" data-sort="total_amount">ค่าน้ำมันที่เติม<span class="sort-ind">⇅</span></th>
@@ -208,7 +223,7 @@ renderLayoutStart([
         </tr>
       </thead>
       <tbody id="vehiclesTableBody">
-        <tr><td colspan="11" class="empty-state">กำลังโหลดข้อมูล...</td></tr>
+        <tr><td colspan="12" class="empty-state">กำลังโหลดข้อมูล...</td></tr>
       </tbody>
       <tfoot id="vehiclesTableFoot"></tfoot>
     </table>
@@ -221,6 +236,7 @@ renderLayoutStart([
         <tr>
           <th>CAR ID</th>
           <th>ทะเบียนรถยนต์</th>
+          <th class="sortable-th" data-sort="vehicle_age_sort">อายุรถ<span class="sort-ind">⇅</span></th>
           <th class="sortable-th" data-sort="month">ประจำเดือน<span class="sort-ind">⇅</span></th>
           <th class="text-right sortable-th" data-sort="monthly_limit">วงเงินบัตร/เดือน<span class="sort-ind">⇅</span></th>
           <th class="text-right sortable-th" data-sort="plans">จำนวนงาน/เดือน<span class="sort-ind">⇅</span></th>
@@ -234,7 +250,7 @@ renderLayoutStart([
         </tr>
       </thead>
       <tbody id="monthlyTableBody">
-        <tr><td colspan="12" class="empty-state">กำลังโหลดข้อมูล...</td></tr>
+        <tr><td colspan="13" class="empty-state">กำลังโหลดข้อมูล...</td></tr>
       </tbody>
       <tfoot id="monthlyTableFoot"></tfoot>
     </table>
@@ -242,7 +258,7 @@ renderLayoutStart([
 
   <!-- VIEW 3: Pivot Table (Zone/Branch/Province x Vehicle — Screenshot 1 Bottom) -->
   <div id="viewPivotWrap" class="hidden">
-    <div class="px-5 pb-3 flex items-center justify-between gap-3 flex-wrap">
+    <div class="no-print px-5 pb-3 flex items-center justify-between gap-3 flex-wrap">
       <div class="text-xs text-slate-500">แสดงจำนวนงานแยกตามสาขา (ser_plans) หรือจำนวนครั้งที่เติมแยกตามจังหวัดสถานีบริการ (ser_fleet_card)</div>
       <div class="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200/70">
         <button type="button" class="mini-tab pivot-mode-tab active px-3 py-1 rounded-md text-xs font-medium" data-mode="by_province">จังหวัดที่เติม (ser_fleet_card)</button>

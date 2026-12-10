@@ -20,7 +20,7 @@ function renderLayoutStart(array $opts): void
     $heading = htmlspecialchars($opts['heading'], ENT_QUOTES, 'UTF-8');
     $scriptPath = (string)$opts['script'];
     $hidePeriod = !empty($opts['hide_period_filter']);
-    $needsCharts = in_array($active, ['overview', 'vehicles', 'persons'], true);
+    $needsCharts = in_array($active, ['overview', 'vehicles', 'persons', 'audit'], true);
     $needsSheetJs = ($active === 'import');
 
     $rootDir = dirname(__DIR__);
@@ -64,6 +64,13 @@ function renderLayoutStart(array $opts): void
                     'label' => 'รายการเติมน้ำมัน',
                     'desc' => 'ใบกำกับภาษี & ตรวจความผิดปกติ',
                     'icon' => '<path d="M3 22h12"/><path d="M4 9h10"/><path d="M14 22V4a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v18"/><path d="M14 13h2a2 2 0 0 1 2 2v2a2 2 0 0 0 2 2a2 2 0 0 0 2-2V9.83a2 2 0 0 0-.59-1.42L18 5"/>',
+                ],
+                [
+                    'key' => 'audit',
+                    'href' => 'audit.php',
+                    'label' => 'สถิติเช็คน้ำมัน 4 เดือน',
+                    'desc' => 'วิเคราะห์เชิงลึก & บิลผิดปกติ',
+                    'icon' => '<path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/><circle cx="19" cy="9" r="1.5"/>',
                 ],
             ],
         ],
@@ -291,7 +298,7 @@ function renderLayoutStart(array $opts): void
             <svg class="w-5 h-5 text-rose-500 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
             <span id="errorText"></span>
           </div>
-          <button type="button" class="px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 text-xs font-semibold hover:bg-rose-100 shrink-0" onclick="document.getElementById('refreshBtn').click()">ลองใหม่</button>
+          <button type="button" class="px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 text-xs font-semibold hover:bg-rose-100 shrink-0" onclick="(document.getElementById('refreshBtn') || document.getElementById('auditRefreshBtn'))?.click() || location.reload()">ลองใหม่</button>
         </div>
     <?php
 }

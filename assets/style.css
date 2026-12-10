@@ -587,6 +587,56 @@ tr:hover .dist-edit-icon,
   }
 }
 
+/* Audit Formula Tooltip (? badge) */
+.audit-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: help;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+.audit-tip:hover,
+.audit-tip:focus {
+  background: #0d6b57;
+  color: #ffffff;
+  outline: none;
+}
+.audit-tip::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  transform: translateX(-50%);
+  width: 240px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #0f172a;
+  color: #f8fafc;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal;
+  box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.35);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+  z-index: 80;
+}
+.audit-tip:hover::after,
+.audit-tip:focus::after {
+  opacity: 1;
+}
+
 /* Print / Save PDF Report Styles */
 .print-only {
   display: none;
@@ -609,7 +659,8 @@ tr:hover .dist-edit-icon,
   .fuel-toast,
   .no-print,
   .dist-edit-icon,
-  .sort-ind {
+  .sort-ind,
+  .audit-tip {
     display: none !important;
   }
   .print-only {
@@ -622,12 +673,16 @@ tr:hover .dist-edit-icon,
     max-width: none !important;
     padding: 0 !important;
   }
-  #vehReportSection {
+  #vehReportSection,
+  #auditMonthlySection,
+  #auditLogSection {
     border: none !important;
     box-shadow: none !important;
     border-radius: 0 !important;
   }
-  #vehReportSection .overflow-x-auto {
+  #vehReportSection .overflow-x-auto,
+  #auditMonthlySection .overflow-x-auto,
+  #auditLogSection .overflow-x-auto {
     overflow: visible !important;
   }
   table.data-table {

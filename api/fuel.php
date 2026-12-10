@@ -95,12 +95,37 @@ function formatMonthLabel(string $ym): string
 }
 
 /**
- * ทำความสะอาดชื่อประเภทน้ำมัน (คงชื่อเกรด/แบรนด์ เช่น HI DIESEL S (BCP), DIESEL (PTT))
+ * จัดกลุ่มประเภทน้ำมัน (รวม Diesel PTT/BCP เป็น "Diesel", รวม Gasohol 91 PTT/BCP เป็น "Gasohol 91" ฯลฯ)
  */
 function normalizeFuelCategory(string $raw): string
 {
     $s = preg_replace('/\s+/u', ' ', trim($raw)) ?? trim($raw);
-    return $s !== '' ? $s : 'ไม่ระบุ';
+    if ($s === '' || $s === '-') {
+        return 'ไม่ระบุ';
+    }
+    $lower = mb_strtolower($s, 'UTF-8');
+    if (strpos($lower, 'diesel') !== false || strpos($lower, 'ดีเซล') !== false) {
+        return 'Diesel';
+    }
+    if (strpos($lower, 'e85') !== false) {
+        return 'Gasohol E85';
+    }
+    if (strpos($lower, 'e20') !== false) {
+        return 'Gasohol E20';
+    }
+    if (
+        (strpos($lower, 'gasohol') !== false || strpos($lower, 'แก๊สโซฮอล') !== false || strpos($lower, 'g91') !== false) &&
+        strpos($lower, '91') !== false
+    ) {
+        return 'Gasohol 91';
+    }
+    if (
+        (strpos($lower, 'gasohol') !== false || strpos($lower, 'แก๊สโซฮอล') !== false || strpos($lower, 'g95') !== false) &&
+        strpos($lower, '95') !== false
+    ) {
+        return 'Gasohol 95';
+    }
+    return $s;
 }
 
 /**
@@ -405,7 +430,7 @@ try {
     $cacheSuffix = $range === 'custom'
         ? ($rawStartParam . '|' . $rawEndParam)
         : ($range === 'month' ? $rawMonthParam : '');
-    $cacheKey = 'fuel_v11|' . $range . '|' . $cacheSuffix;
+    $cacheKey = 'fuel_v12|' . $range . '|' . $cacheSuffix;
     if (!$forceRefresh) {
         $cached = FuelCache::get($cacheKey, 180);
         if ($cached !== null) {

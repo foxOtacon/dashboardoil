@@ -10,6 +10,7 @@ $allowedPages = [
     'vehicles' => 'vehicles.php',
     'persons' => 'persons.php',
     'transactions' => 'transactions.php',
+    'audit' => 'audit.php',
     'import' => 'import.php',
     'duplicates' => 'duplicates.php',
 ];

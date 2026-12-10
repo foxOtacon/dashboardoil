@@ -1154,14 +1154,21 @@
             ? 'bg-amber-50/25'
             : '';
 
+        const mergedBadge = (r.merged_count || 1) > 1
+          ? `<span class="inline-block px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold bg-sky-50 text-sky-700 border border-sky-200" title="รวมบิลบัตรเดียวกันที่ห่างกัน ${formatNumber(r.merged_span_minutes, 1)} นาที (${escapeHtml(r.merged_time_range || '')})">รวม ${formatNumber(r.merged_count)} บิล (≤10น.)</span>`
+          : '';
+        const timeText = (r.merged_count || 1) > 1 && r.merged_time_range
+          ? `${escapeHtml(r.merged_time_range)} น.`
+          : `${escapeHtml(r.txn_time || '-')} น.`;
+
         return `
           <tr data-log-idx="${startIdx + i}" class="${rowBg}">
             <td class="whitespace-nowrap">
               <div class="cell-primary">${formatThaiDate(r.txn_date)}</div>
-              <div class="cell-sub mono">${escapeHtml(r.txn_time || '-')} น.</div>
+              <div class="cell-sub mono">${timeText}</div>
             </td>
             <td>
-              <div class="cell-primary">${escapeHtml(r.plate)} <span class="tag-chip ml-1">${escapeHtml(r.branch)}</span></div>
+              <div class="cell-primary">${escapeHtml(r.plate)} <span class="tag-chip ml-1">${escapeHtml(r.branch)}</span> ${mergedBadge}</div>
               <div class="cell-sub">${escapeHtml(r.driver)} · ${escapeHtml(r.station)}</div>
             </td>
             <td class="text-right tabular-nums whitespace-nowrap">
@@ -1218,6 +1225,29 @@
       ? `<a href="${escapeHtml(r.receipt_url)}" target="_blank" rel="noopener noreferrer" class="link-btn mt-1">เปิดดูหลักฐานใบเสร็จ &nearr;</a>`
       : '<span class="text-xs text-slate-400">ไม่มีลิงก์ใบเสร็จ</span>';
 
+    const mergedSectionHtml = (r.merged_count || 1) > 1 && Array.isArray(r.merged_bills) && r.merged_bills.length > 1
+      ? `
+        <div class="detail-item-full">
+          <div class="detail-label mb-1.5">รายละเอียดการรวมบิลอัตโนมัติ (รูดบัตรเดียวกันห่างไม่เกิน 10 นาที · รวม ${formatNumber(r.merged_count)} บิล · ช่วง ${escapeHtml(r.merged_time_range || '-')} น.)</div>
+          <div class="rounded-xl border border-sky-200 bg-sky-50/60 px-3 py-2 space-y-1.5">
+            ${r.merged_bills.map((mb, idx) => `
+              <div class="flex items-center justify-between gap-2 text-xs ${idx > 0 ? 'pt-1.5 border-t border-sky-200/60' : ''}">
+                <div class="text-slate-700">
+                  <span class="font-semibold mono">#${escapeHtml(mb.id)}</span>
+                  · เวลา <span class="mono">${escapeHtml(mb.time || '-')}</span>
+                  · ไมล์ <span class="tabular-nums">${mb.odometer > 0 ? formatNumber(mb.odometer) : '0'}</span>
+                  ${mb.tax_invoice ? `· ใบกำกับ <span class="mono">${escapeHtml(mb.tax_invoice)}</span>` : ''}
+                </div>
+                <div class="font-semibold tabular-nums text-slate-900 whitespace-nowrap">
+                  ${formatNumber(mb.liters, 2)} ล. · ${formatBaht(mb.amount, 2)}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `
+      : '';
+
     const body = `
       <div class="detail-grid">
         <div>
@@ -1260,6 +1290,7 @@
           <div class="detail-label">สถานีบริการน้ำมัน</div>
           <div class="detail-val">${escapeHtml(r.station)} ${r.station_branch ? `(${escapeHtml(r.station_branch)})` : ''}</div>
         </div>
+        ${mergedSectionHtml}
         <div class="detail-item-full">
           <div class="detail-label mb-1.5">ผลการตรวจสอบอัตโนมัติ (Audit Findings)</div>
           <div class="space-y-1.5">${flagsHtml}</div>

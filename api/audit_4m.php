@@ -16,6 +16,7 @@ header('Content-Type: application/json; charset=utf-8');
 
 require_once dirname(__DIR__) . '/DatabaseClient.php';
 require_once dirname(__DIR__) . '/includes/cache.php';
+require_once dirname(__DIR__) . '/includes/fleet_merge.php';
 
 function auditCleanStr($val): string
 {
@@ -154,7 +155,7 @@ try {
     $rawEndMonth = trim((string)($_GET['end_month'] ?? $rawStartMonth));
     $rawYear = trim((string)($_GET['year'] ?? ''));
 
-    $cacheKey = 'audit_4m_v3|' . $mode . '|' . $rawStart . '|' . $rawEnd . '|' . $rawStartMonth . '|' . $rawEndMonth . '|' . $rawYear;
+    $cacheKey = 'audit_4m_v4|' . $mode . '|' . $rawStart . '|' . $rawEnd . '|' . $rawStartMonth . '|' . $rawEndMonth . '|' . $rawYear;
     if (!$forceRefresh) {
         $cached = FuelCache::get($cacheKey, 180);
         if ($cached !== null) {
@@ -332,7 +333,7 @@ try {
         'fleet_seed' => [
             'table' => 'ser_fleet_card',
             'query' => [
-                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร","จำนวนลิตร","จำนวนเงินรวมภาษีมูลค่"',
+                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","หมายเลขบัตรฟลีทการ์ด","เลขกิโลเมตร","จำนวนลิตร","จำนวนเงินรวมภาษีมูลค่"',
                 $txnDateCol => [
                     'gte.' . $seedStartDate,
                     'lte.' . $seedEndDate,
@@ -357,9 +358,19 @@ try {
     ];
 
     $fetched = $db->selectAllParallel($jobs, 2);
-    $fleetRows = $fetched['fleet_main'] ?? [];
-    $seedRows = $fetched['fleet_seed'] ?? [];
+    $rawFleetRows = $fetched['fleet_main'] ?? [];
+    $rawSeedRows = $fetched['fleet_seed'] ?? [];
     $planRows = $fetched['plans_main'] ?? [];
+
+    // รวมรายการเติมน้ำมันของบัตรฟลีทการ์ดใบเดียวกันที่ห่างกันไม่เกิน 10 นาที ให้เป็นการเติมครั้งเดียวกัน
+    $fleetRows = mergeFleetCardSessions($rawFleetRows, 10);
+    $seedRows = mergeFleetCardSessions($rawSeedRows, 10);
+    $mergedSessionsCount = 0;
+    foreach ($fleetRows as $frTmp) {
+        if ((int)($frTmp['_merged_count'] ?? 1) > 1) {
+            $mergedSessionsCount++;
+        }
+    }
 
     // ชื่อประจำรถเพิ่มเติม (สอดคล้องกับ api/fuel.php)
     $plateOwnerNames = [
@@ -714,6 +725,11 @@ try {
             'eff_liters' => $bm['eff_liters'] ?? round($liters, 2),
             'eff_amount' => $bm['eff_amount'] ?? $amount,
             'merged_missing_bills' => (int)($bm['merged_missing_bills'] ?? 0),
+            'merged_count' => (int)($r['_merged_count'] ?? 1),
+            'merged_span_minutes' => (float)($r['_merged_span_minutes'] ?? 0.0),
+            'merged_time_range' => (string)($r['_merged_time_range'] ?? ''),
+            'merged_ids' => $r['_merged_ids'] ?? [$id],
+            'merged_bills' => $r['_merged_bills'] ?? [],
             'km_per_liter' => $bm['km_per_liter'],
             'baht_per_km' => $bm['baht_per_km'],
             'receipt_url' => auditCleanStr($r['หลักฐานใบเสร็จ'] ?? ''),
@@ -740,6 +756,9 @@ try {
             'earliest_data_date' => $earliestDataDateStr,
             'available_years' => $availableYears,
             'total_rows' => count($rowsOut),
+            'raw_rows' => count($rawFleetRows),
+            'merged_sessions_count' => $mergedSessionsCount,
+            'merge_window_minutes' => 10,
             'updated_at' => date('Y-m-d H:i:s'),
         ],
         'filters' => [

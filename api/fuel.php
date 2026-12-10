@@ -19,6 +19,7 @@ require_once dirname(__DIR__) . '/DatabaseClient.php';
 require_once dirname(__DIR__) . '/includes/cache.php';
 require_once dirname(__DIR__) . '/includes/distance_overrides.php';
 require_once dirname(__DIR__) . '/includes/vehicle_meta_overrides.php';
+require_once dirname(__DIR__) . '/includes/fleet_merge.php';
 
 function cleanStr($value): string
 {
@@ -430,7 +431,7 @@ try {
     $cacheSuffix = $range === 'custom'
         ? ($rawStartParam . '|' . $rawEndParam)
         : ($range === 'month' ? $rawMonthParam : '');
-    $cacheKey = 'fuel_v12|' . $range . '|' . $cacheSuffix;
+    $cacheKey = 'fuel_v13|' . $range . '|' . $cacheSuffix;
     if (!$forceRefresh) {
         $cached = FuelCache::get($cacheKey, 180);
         if ($cached !== null) {
@@ -652,7 +653,7 @@ try {
         $parallelJobs['fleet_cmp_before'] = [
             'table' => 'ser_fleet_card',
             'query' => [
-                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","วงเงินบัตรต่อเดือน-บา","จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร","เลขกิโลเมตร"',
+                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","หมายเลขบัตรฟลีทการ์ด","วงเงินบัตรต่อเดือน-บา","จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร","เลขกิโลเมตร"',
                 $txnDateCol => [
                     'gte.' . $cmpStartStr,
                     'lte.' . $beforeEndStr,
@@ -665,7 +666,7 @@ try {
         $parallelJobs['fleet_cmp_odo'] = [
             'table' => 'ser_fleet_card',
             'query' => [
-                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
+                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","หมายเลขบัตรฟลีทการ์ด","เลขกิโลเมตร"',
                 $txnDateCol => [
                     'gte.' . $cmpStartDt->modify('-45 days')->format('Y-m-d'),
                     'lte.' . $cmpStartDt->modify('-1 day')->format('Y-m-d'),
@@ -694,7 +695,7 @@ try {
             $parallelJobs['fleet_cmp_after'] = [
                 'table' => 'ser_fleet_card',
                 'query' => [
-                    'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","วงเงินบัตรต่อเดือน-บา","จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร","เลขกิโลเมตร"',
+                    'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","หมายเลขบัตรฟลีทการ์ด","วงเงินบัตรต่อเดือน-บา","จำนวนเงินรวมภาษีมูลค่","จำนวนลิตร","เลขกิโลเมตร"',
                     $txnDateCol => [
                         'gte.' . $afterStartStr,
                         'lte.' . $cmpEndStr,
@@ -738,7 +739,7 @@ try {
         $parallelJobs['fleet_odo'] = [
             'table' => 'ser_fleet_card',
             'query' => [
-                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
+                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","หมายเลขบัตรฟลีทการ์ด","เลขกิโลเมตร"',
                 $txnDateCol => [
                     'gte.' . $odoLookbackStart,
                     'lte.' . $odoLookbackEnd,
@@ -774,7 +775,7 @@ try {
         $parallelJobs['fleet_next_month'] = [
             'table' => 'ser_fleet_card',
             'query' => [
-                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","เลขกิโลเมตร"',
+                'select' => 'id,"วันที่ทำรายการ","เวลาที่ทำรายการ","ทะเบียนรถ","หมายเลขบัตรฟลีทการ์ด","เลขกิโลเมตร"',
                 $txnDateCol => [
                     'gte.' . $lookaheadStart,
                     'lte.' . $lookaheadEnd,
@@ -788,9 +789,9 @@ try {
 
     $fetched = $db->selectAllParallel($parallelJobs);
 
-    $fleetRows = $fetched['fleet_main'] ?? [];
+    $fleetRows = mergeFleetCardSessions($fetched['fleet_main'] ?? [], 10);
     $planRows = $fetched['plans_main'] ?? [];
-    $fleetNextMonthRows = $fetched['fleet_next_month'] ?? [];
+    $fleetNextMonthRows = mergeFleetCardSessions($fetched['fleet_next_month'] ?? [], 10);
 
     // 2) คำนวณยอดเปรียบเทียบช่วงก่อนหน้า และฐานเลขกิโลเมตรโดยไม่ต้องยิง query ซ้ำ
     $prevAmount = 0.0;
@@ -811,9 +812,9 @@ try {
     }
 
     if ($needExtraCmp) {
-        $fleetCmpBefore = $fetched['fleet_cmp_before'] ?? [];
-        $fleetCmpOdo = $fetched['fleet_cmp_odo'] ?? [];
-        $fleetCmpAfter = $fetched['fleet_cmp_after'] ?? [];
+        $fleetCmpBefore = mergeFleetCardSessions($fetched['fleet_cmp_before'] ?? [], 10);
+        $fleetCmpOdo = mergeFleetCardSessions($fetched['fleet_cmp_odo'] ?? [], 10);
+        $fleetCmpAfter = mergeFleetCardSessions($fetched['fleet_cmp_after'] ?? [], 10);
         $plansCmpBefore = $fetched['plans_cmp_before'] ?? [];
         $plansCmpAfter = $fetched['plans_cmp_after'] ?? [];
 
@@ -829,7 +830,7 @@ try {
         $cmpOdoSeedRows = $fleetCmpOdo;
         $cmpPlanRows = array_merge($plansCmpBefore, $planRows, $plansCmpAfter);
     } else {
-        $odoSeedRows = $fetched['fleet_odo'] ?? [];
+        $odoSeedRows = mergeFleetCardSessions($fetched['fleet_odo'] ?? [], 10);
         $cmpFleetRows = $fleetRows;
         $cmpOdoSeedRows = $odoSeedRows;
         $cmpPlanRows = $planRows;
@@ -1647,6 +1648,11 @@ try {
             'day_plans_count' => $dayPlansInfo['count'],
             'day_plans' => $dayPlansInfo['jobs'],
             'flags' => $flags,
+            'merged_count' => (int)($r['_merged_count'] ?? 1),
+            'merged_span_minutes' => (float)($r['_merged_span_minutes'] ?? 0.0),
+            'merged_time_range' => (string)($r['_merged_time_range'] ?? ''),
+            'merged_ids' => $r['_merged_ids'] ?? [$id],
+            'merged_bills' => $r['_merged_bills'] ?? [],
         ];
 
         $vehiclesMap[$pKey]['recent_txns'][] = [

@@ -1,0 +1,644 @@
+(() => {
+  'use strict';
+
+  const {
+    $,
+    escapeHtml,
+    formatNumber,
+    formatBaht,
+    formatThaiDate,
+    debounce,
+    openModal,
+    closeModal,
+  } = window.FuelApp;
+
+  const state = {
+    month: '',
+    customStart: '',
+    customEnd: '',
+    branch: '',
+    vehicle: '',
+    matchFilter: 'all',
+    search: '',
+    view: 'daily', // 'daily' | 'vehicles'
+    page: 1,
+    pageSize: 30,
+    data: null,
+    filteredRows: [],
+    filteredVehicles: [],
+  };
+
+  function setLoading(isLoading) {
+    $('loadingBar')?.classList.toggle('show', isLoading);
+    document.querySelector('main')?.classList.toggle('is-loading', isLoading);
+    const btn = $('uniRefreshBtn');
+    if (btn) {
+      btn.classList.toggle('spinning', isLoading);
+      btn.disabled = isLoading;
+    }
+  }
+
+  function showError(msg) {
+    const el = $('errorBanner');
+    if (!el) return;
+    if (!msg) {
+      el.classList.remove('show');
+      return;
+    }
+    const textEl = $('errorText');
+    if (textEl) textEl.textContent = msg;
+    el.classList.add('show');
+  }
+
+  function initShellControls() {
+    const sidebar = $('sidebar');
+    const backdrop = $('sidebarBackdrop');
+    const closeSidebar = () => {
+      sidebar?.classList.remove('open');
+      backdrop?.classList.remove('show');
+    };
+    $('menuToggle')?.addEventListener('click', () => {
+      sidebar?.classList.toggle('open');
+      backdrop?.classList.toggle('show');
+    });
+    backdrop?.addEventListener('click', closeSidebar);
+    $('modalCloseBtn')?.addEventListener('click', closeModal);
+    $('detailModal')?.addEventListener('click', (e) => {
+      if (e.target === $('detailModal')) closeModal();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeModal();
+    });
+  }
+
+  function gradeCls(kml) {
+    if (kml === null || kml === undefined || Number.isNaN(Number(kml))) {
+      return 'bg-slate-100 text-slate-500';
+    }
+    const v = Number(kml);
+    if (v > 13.0) return 'bg-emerald-100 text-emerald-700';
+    if (v >= 11.0) return 'bg-sky-100 text-sky-700';
+    if (v >= 9.0) return 'bg-amber-100 text-amber-800';
+    return 'bg-rose-100 text-rose-700';
+  }
+
+  function mtSourceLabel(src) {
+    switch (src) {
+      case 'direct': return 'ไมล์สิ้นสุด−เริ่ม';
+      case 'next_start': return 'Fallback วันถัดไป';
+      case 'pending_end': return 'รอไมล์สิ้นสุด';
+      case 'invalid_odo': return 'ไมล์ผิดปกติ';
+      default: return '-';
+    }
+  }
+
+  async function fetchData(forceRefresh = false) {
+    setLoading(true);
+    showError('');
+    try {
+      const params = new URLSearchParams();
+      if (state.customStart && state.customEnd) {
+        params.set('start', state.customStart);
+        params.set('end', state.customEnd);
+      } else if (state.month) {
+        params.set('month', state.month);
+      }
+      if (forceRefresh) params.set('refresh', '1');
+
+      const res = await fetch(`api/unified.php?${params.toString()}`, {
+        headers: { Accept: 'application/json' },
+      });
+      const json = await res.json();
+      if (!res.ok || !json || !json.ok) {
+        throw new Error((json && json.error) || `HTTP ${res.status}`);
+      }
+
+      state.data = json;
+      state.month = json.meta.month || state.month;
+
+      // Sync date inputs
+      if ($('uniStartDate') && json.meta.start_date) $('uniStartDate').value = json.meta.start_date;
+      if ($('uniEndDate') && json.meta.end_date) $('uniEndDate').value = json.meta.end_date;
+      $('uniResetDateBtn')?.classList.toggle('hidden', !json.meta.is_custom_range);
+
+      // Update header
+      const dateEl = $('dateRangeLabel');
+      if (dateEl) {
+        const prefix = json.meta.is_custom_range ? 'ช่วงวันที่เลือก' : `ประจำเดือน ${json.meta.month_label}`;
+        dateEl.textContent = `${prefix} (${formatThaiDate(json.meta.start_date)} – ${formatThaiDate(json.meta.end_date)})`;
+      }
+      const updEl = $('updatedAtLabel');
+      if (updEl && json.meta.updated_at) {
+        updEl.textContent = `อัปเดต ${String(json.meta.updated_at).slice(11, 16)} น.`;
+      }
+      const sideEl = $('sidebarLatestData');
+      if (sideEl && json.meta.latest_data_date) {
+        sideEl.textContent = `ข้อมูลล่าสุด: ${formatThaiDate(json.meta.latest_data_date)}`;
+      }
+
+      populateFilters(json);
+      state.page = 1;
+      applyFiltersAndRender();
+    } catch (err) {
+      showError(`ไม่สามารถโหลดข้อมูลรวมทุกตารางได้: ${err.message || err}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function populateFilters(data) {
+    const monthSel = $('uniMonthSelect');
+    if (monthSel) {
+      const opts = data.meta.month_options || [];
+      monthSel.innerHTML = opts.map((m) => (
+        `<option value="${escapeHtml(m.ym)}"${m.ym === data.meta.month ? ' selected' : ''}>${escapeHtml(m.label)}</option>`
+      )).join('');
+    }
+
+    const branchSel = $('uniBranchFilter');
+    if (branchSel) {
+      const branches = data.meta.branches || [];
+      if (state.branch && !branches.includes(state.branch)) state.branch = '';
+      branchSel.innerHTML = `<option value="">ทุกสาขา (${branches.length})</option>` +
+        branches.map((b) => `<option value="${escapeHtml(b)}"${b === state.branch ? ' selected' : ''}>${escapeHtml(b)}</option>`).join('');
+    }
+
+    populateVehicleFilter();
+  }
+
+  function populateVehicleFilter() {
+    const data = state.data;
+    const vehSel = $('uniVehicleFilter');
+    if (!data || !vehSel) return;
+    const vehicles = (data.vehicles || []).filter((v) => !state.branch || v.branch === state.branch);
+    if (state.vehicle && !vehicles.some((v) => v.plate_key === state.vehicle)) state.vehicle = '';
+    vehSel.innerHTML = `<option value="">รถทุกคัน (${vehicles.length} คัน)</option>` +
+      vehicles.map((v) => (
+        `<option value="${escapeHtml(v.plate_key)}"${v.plate_key === state.vehicle ? ' selected' : ''}>${escapeHtml(v.plate)} (${escapeHtml(v.branch)} · ${escapeHtml(v.driver)})</option>`
+      )).join('');
+  }
+
+  function applyFiltersAndRender() {
+    const data = state.data;
+    if (!data) return;
+
+    const q = state.search.trim().toLowerCase();
+
+    const filteredRows = (data.rows || []).filter((r) => {
+      if (state.branch && r.branch !== state.branch) return false;
+      if (state.vehicle && r.plate_key !== state.vehicle) return false;
+
+      if (state.matchFilter === 'all3' && !(r.has_plan && r.has_mt && r.has_fc)) return false;
+      if (state.matchFilter === 'has_mt' && !r.has_mt) return false;
+      if (state.matchFilter === 'has_fc' && !r.has_fc) return false;
+      if (state.matchFilter === 'has_plan' && !r.has_plan) return false;
+      if (state.matchFilter === 'missing_mt' && !(!r.has_mt && (r.has_plan || r.has_fc))) return false;
+      if (state.matchFilter === 'fc_no_plan' && !(r.has_fc && !r.has_plan)) return false;
+
+      if (q) {
+        const hay = [
+          r.date,
+          r.plate,
+          r.car_id,
+          r.branch,
+          r.driver,
+          ...(r.fc_stations || []),
+          ...(r.plan_jobs || []).map((j) => `${j.so_no} ${j.customer}`),
+        ].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const filteredVehicles = (data.vehicles || []).filter((v) => {
+      if (state.branch && v.branch !== state.branch) return false;
+      if (state.vehicle && v.plate_key !== state.vehicle) return false;
+      if (q) {
+        const hay = `${v.plate} ${v.car_id} ${v.branch} ${v.driver}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    state.filteredRows = filteredRows;
+    state.filteredVehicles = filteredVehicles;
+
+    const maxPage = Math.max(1, Math.ceil(filteredRows.length / state.pageSize));
+    if (state.page > maxPage) state.page = maxPage;
+
+    renderKpis(filteredRows);
+    renderTabCounts();
+    renderDailyTable();
+    renderVehiclesTable();
+  }
+
+  function renderKpis(rows) {
+    let all3 = 0;
+    let planTotal = 0;
+    let planComp = 0;
+    let mtRows = 0;
+    let mtKm = 0;
+    let fcTxns = 0;
+    let fcLiters = 0;
+    let fcAmount = 0;
+
+    const allVeh = new Set();
+    const planVeh = new Set();
+    const mtVeh = new Set();
+    const fcVeh = new Set();
+
+    for (const r of rows) {
+      allVeh.add(r.plate_key);
+      if (r.has_plan && r.has_mt && r.has_fc) all3++;
+      if (r.has_plan) {
+        planVeh.add(r.plate_key);
+        planTotal += r.plan_count;
+        planComp += r.plan_completed;
+      }
+      if (r.has_mt) {
+        mtVeh.add(r.plate_key);
+        mtRows++;
+        mtKm += r.mt_distance_km;
+      }
+      if (r.has_fc) {
+        fcVeh.add(r.plate_key);
+        fcTxns += r.fc_txns;
+        fcLiters += r.fc_liters;
+        fcAmount += r.fc_amount;
+      }
+    }
+
+    if ($('uniKpiTotalRows')) $('uniKpiTotalRows').textContent = formatNumber(rows.length);
+    if ($('uniKpiTotalVeh')) $('uniKpiTotalVeh').textContent = `(${formatNumber(allVeh.size)} คัน)`;
+    if ($('uniKpiAll3')) $('uniKpiAll3').textContent = `ครบทั้ง 3 ตาราง: ${formatNumber(all3)} รายการ`;
+
+    if ($('uniKpiPlans')) $('uniKpiPlans').textContent = formatNumber(planTotal);
+    if ($('uniKpiPlansMeta')) $('uniKpiPlansMeta').textContent = `เสร็จแล้ว ${formatNumber(planComp)} งาน · ${formatNumber(planVeh.size)} คัน`;
+
+    if ($('uniKpiMtKm')) $('uniKpiMtKm').textContent = formatNumber(mtKm, 0);
+    if ($('uniKpiMtMeta')) $('uniKpiMtMeta').textContent = `ลงข้อมูล ${formatNumber(mtRows)} เที่ยว · ${formatNumber(mtVeh.size)} คัน`;
+
+    if ($('uniKpiFcAmount')) $('uniKpiFcAmount').textContent = formatBaht(fcAmount, 0);
+    if ($('uniKpiFcMeta')) $('uniKpiFcMeta').textContent = `${formatNumber(fcLiters, 2)} ลิตร · ${formatNumber(fcTxns)} บิล · ${formatNumber(fcVeh.size)} คัน`;
+  }
+
+  function renderTabCounts() {
+    if ($('uniTabDailyCnt')) $('uniTabDailyCnt').textContent = formatNumber(state.filteredRows.length);
+    if ($('uniTabVehCnt')) $('uniTabVehCnt').textContent = formatNumber(state.filteredVehicles.length);
+  }
+
+  function renderDailyTable() {
+    const tbody = $('uniDailyBody');
+    if (!tbody) return;
+
+    const total = state.filteredRows.length;
+    const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+    const startIdx = (state.page - 1) * state.pageSize;
+    const slice = state.filteredRows.slice(startIdx, startIdx + state.pageSize);
+
+    if ($('uniPageInfo')) {
+      $('uniPageInfo').textContent = total > 0
+        ? `แสดง ${formatNumber(startIdx + 1)}–${formatNumber(Math.min(startIdx + state.pageSize, total))} จาก ${formatNumber(total)} รายการ`
+        : 'แสดง 0 รายการ';
+    }
+    if ($('uniPageIndicator')) $('uniPageIndicator').textContent = `หน้า ${state.page} / ${totalPages}`;
+    if ($('uniPrevPageBtn')) $('uniPrevPageBtn').disabled = state.page <= 1;
+    if ($('uniNextPageBtn')) $('uniNextPageBtn').disabled = state.page >= totalPages;
+
+    if (slice.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-state">ไม่พบข้อมูลตามเงื่อนไขที่กรอง</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = slice.map((r) => {
+      const pills = [
+        `<span class="px-1.5 py-0.5 rounded text-[11px] font-semibold ${r.has_plan ? 'bg-indigo-50 text-indigo-700 border border-indigo-200/70' : 'bg-slate-100 text-slate-300'}">P</span>`,
+        `<span class="px-1.5 py-0.5 rounded text-[11px] font-semibold ${r.has_mt ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/70' : 'bg-slate-100 text-slate-300'}">MT</span>`,
+        `<span class="px-1.5 py-0.5 rounded text-[11px] font-semibold ${r.has_fc ? 'bg-amber-50 text-amber-800 border border-amber-200/70' : 'bg-slate-100 text-slate-300'}">FC</span>`,
+      ].join('');
+
+      let mtOdoHtml = '<span class="text-slate-300">-</span>';
+      if (r.has_mt && r.mt_start_odo !== null) {
+        const endTxt = r.mt_end_odo !== null
+          ? formatNumber(r.mt_end_odo, 0)
+          : (r.mt_next_start_odo !== null ? `${formatNumber(r.mt_next_start_odo, 0)}*` : '-');
+        mtOdoHtml = `<span class="font-mono text-xs text-slate-700">${formatNumber(r.mt_start_odo, 0)} → ${endTxt}</span>`;
+      }
+
+      return `
+        <tr class="cursor-pointer hover:bg-slate-50/80 transition-colors" data-key="${escapeHtml(r.key)}">
+          <td class="whitespace-nowrap font-medium text-slate-800">${escapeHtml(formatThaiDate(r.date))}</td>
+          <td>
+            <div class="font-semibold text-slate-900">${escapeHtml(r.plate)} <span class="text-[11px] font-normal text-slate-400">(${escapeHtml(r.branch)})</span></div>
+            <div class="text-[11px] text-slate-400">${escapeHtml(r.driver)}</div>
+          </td>
+          <td class="text-center whitespace-nowrap"><div class="inline-flex items-center gap-1">${pills}</div></td>
+          <td class="text-center tabular-nums">
+            ${r.has_plan
+              ? `<span class="font-semibold text-indigo-700">${r.plan_completed}/${r.plan_count}</span> <span class="text-[11px] text-slate-400">งาน</span>`
+              : '<span class="text-slate-300">-</span>'}
+          </td>
+          <td class="text-center whitespace-nowrap">${mtOdoHtml}</td>
+          <td class="text-right tabular-nums ${r.mt_distance_km > 0 ? 'font-semibold text-emerald-700' : 'text-slate-300'}">${r.mt_distance_km > 0 ? formatNumber(r.mt_distance_km, 0) : '-'}</td>
+          <td class="text-right tabular-nums ${r.fc_liters > 0 ? 'font-medium text-slate-800' : 'text-slate-300'}">${r.fc_liters > 0 ? formatNumber(r.fc_liters, 2) : '-'}</td>
+          <td class="text-right tabular-nums ${r.fc_amount > 0 ? 'font-medium text-slate-800' : 'text-slate-300'}">${r.fc_amount > 0 ? formatNumber(r.fc_amount, 2) : '-'}</td>
+          <td class="text-center tabular-nums">
+            ${r.mtd_kml !== null
+              ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${gradeCls(r.mtd_kml)}">${formatNumber(r.mtd_kml, 2)}</span>`
+              : '<span class="text-slate-300">-</span>'}
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    tbody.querySelectorAll('tr[data-key]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        const key = tr.getAttribute('data-key');
+        const row = state.filteredRows.find((x) => x.key === key);
+        if (row) openUnifiedDetailModal(row);
+      });
+    });
+  }
+
+  function openUnifiedDetailModal(r) {
+    const title = `${r.plate} · ${formatThaiDate(r.date)}`;
+    const subtitle = `
+      <span class="tag-chip">สาขา ${escapeHtml(r.branch)}</span>
+      <span class="tag-chip">คนขับ: ${escapeHtml(r.driver)}</span>
+      <span class="tag-chip">CAR ID: ${escapeHtml(r.car_id)}</span>
+    `;
+
+    // Section 1: ser_morning_talk
+    const mtHtml = r.has_mt ? `
+      <div class="rounded-xl border border-emerald-200/80 bg-emerald-50/40 p-3.5 text-xs space-y-1.5">
+        <div class="font-semibold text-emerald-800 flex items-center justify-between">
+          <span>1. Morning Talk (ser_morning_talk)</span>
+          <span class="px-2 py-0.5 rounded-full bg-white text-emerald-700 border border-emerald-200">${escapeHtml(mtSourceLabel(r.mt_source))}</span>
+        </div>
+        <div class="grid grid-cols-3 gap-2 pt-1">
+          <div><div class="text-slate-400">ไมล์เริ่ม</div><div class="font-mono font-semibold text-slate-800">${r.mt_start_odo !== null ? formatNumber(r.mt_start_odo, 0) : '-'}</div></div>
+          <div><div class="text-slate-400">ไมล์สิ้นสุด</div><div class="font-mono font-semibold text-slate-800">${r.mt_end_odo !== null ? formatNumber(r.mt_end_odo, 0) : (r.mt_next_start_odo !== null ? `${formatNumber(r.mt_next_start_odo, 0)}*` : '-')}</div></div>
+          <div><div class="text-slate-400">ระยะทางวันนั้น</div><div class="font-bold text-emerald-700">${formatNumber(r.mt_distance_km, 0)} กม.</div></div>
+        </div>
+      </div>
+    ` : `
+      <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
+        <strong>1. Morning Talk (ser_morning_talk):</strong> ไม่มีบันทึกในวันนี้
+      </div>
+    `;
+
+    // Section 2: ser_fleet_card
+    const fcHtml = r.has_fc ? `
+      <div class="rounded-xl border border-amber-200/80 bg-amber-50/40 p-3.5 text-xs space-y-2">
+        <div class="font-semibold text-amber-900 flex items-center justify-between">
+          <span>2. เติมน้ำมัน (ser_fleet_card)</span>
+          <span>${r.fc_txns} บิล · ${formatNumber(r.fc_liters, 2)} ลิตร · ${formatBaht(r.fc_amount, 2)}</span>
+        </div>
+        <div class="space-y-1.5">
+          ${(r.fc_bills || []).map((b) => `
+            <div class="rounded-lg bg-white border border-amber-100 px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <div class="font-semibold text-slate-800">${escapeHtml(b.station)} <span class="font-normal text-slate-400">(${escapeHtml(b.fuel_type)})</span></div>
+                <div class="text-[11px] text-slate-400">เวลา ${escapeHtml(b.time || '-')} · เลขไมล์ปั๊ม: ${b.odo ? formatNumber(b.odo, 0) : '-'} · ใบกำกับ: ${escapeHtml(b.invoice || '-')}</div>
+              </div>
+              <div class="text-right tabular-nums">
+                <div class="font-bold text-slate-900">${formatBaht(b.amount, 2)}</div>
+                <div class="text-[11px] text-slate-500">${formatNumber(b.liters, 2)} ลิตร</div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    ` : `
+      <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
+        <strong>2. เติมน้ำมัน (ser_fleet_card):</strong> ไม่มีการเติมน้ำมันในวันนี้
+      </div>
+    `;
+
+    // Section 3: ser_plans
+    const plHtml = r.has_plan ? `
+      <div class="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3.5 text-xs space-y-2">
+        <div class="font-semibold text-indigo-900 flex items-center justify-between">
+          <span>3. แผนงานบริการ (ser_plans)</span>
+          <span>เสร็จ ${r.plan_completed} / ${r.plan_count} งาน</span>
+        </div>
+        <div class="space-y-1.5 max-h-56 overflow-y-auto">
+          ${(r.plan_jobs || []).map((j) => `
+            <div class="rounded-lg bg-white border border-indigo-100 px-3 py-2 flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="font-semibold text-slate-800 truncate">${escapeHtml(j.customer || '-')}</div>
+                <div class="text-[11px] text-slate-400">SO: ${escapeHtml(j.so_no || '-')} · ${escapeHtml(j.job_type || '-')} · ${escapeHtml(j.driver || '-')}</div>
+              </div>
+              <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${j.completed ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}">${j.completed ? 'เสร็จแล้ว' : 'ยังไม่ปิด'}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    ` : `
+      <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
+        <strong>3. แผนงานบริการ (ser_plans):</strong> ไม่มีแผนงานในวันนี้
+      </div>
+    `;
+
+    openModal(title, subtitle, `<div class="space-y-3">${mtHtml}${fcHtml}${plHtml}</div>`);
+  }
+
+  function renderVehiclesTable() {
+    const tbody = $('uniVehiclesBody');
+    if (!tbody) return;
+
+    const list = state.filteredVehicles;
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="10" class="empty-state">ไม่พบข้อมูลรถตามเงื่อนไขที่กรอง</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = list.map((v) => `
+      <tr class="cursor-pointer hover:bg-slate-50/80 transition-colors" data-vplate="${escapeHtml(v.plate_key)}">
+        <td>
+          <div class="font-semibold text-slate-900">${escapeHtml(v.plate)}</div>
+          <div class="text-[11px] text-slate-400">CAR ID: ${escapeHtml(v.car_id)}</div>
+        </td>
+        <td>
+          <div class="text-slate-700 font-medium">${escapeHtml(v.branch)}</div>
+          <div class="text-[11px] text-slate-400">${escapeHtml(v.driver)}</div>
+        </td>
+        <td class="text-center tabular-nums">
+          ${v.plan_count > 0 ? `<span class="font-semibold text-indigo-700">${formatNumber(v.plan_completed)}/${formatNumber(v.plan_count)}</span>` : '<span class="text-slate-300">-</span>'}
+        </td>
+        <td class="text-center tabular-nums">${v.mt_days > 0 ? `${formatNumber(v.mt_days)} วัน` : '<span class="text-slate-300">-</span>'}</td>
+        <td class="text-right tabular-nums ${v.mt_distance_km > 0 ? 'font-semibold text-emerald-700' : 'text-slate-300'}">${v.mt_distance_km > 0 ? formatNumber(v.mt_distance_km, 0) : '-'}</td>
+        <td class="text-right tabular-nums ${v.fc_liters > 0 ? 'text-slate-800' : 'text-slate-300'}">${v.fc_liters > 0 ? formatNumber(v.fc_liters, 2) : '-'}</td>
+        <td class="text-right tabular-nums ${v.fc_amount > 0 ? 'font-semibold text-slate-900' : 'text-slate-300'}">${v.fc_amount > 0 ? formatNumber(v.fc_amount, 2) : '-'}</td>
+        <td class="text-center tabular-nums">
+          ${v.mtd_kml !== null ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${gradeCls(v.mtd_kml)}">${formatNumber(v.mtd_kml, 2)}</span>` : '<span class="text-slate-300">-</span>'}
+        </td>
+        <td class="text-center tabular-nums text-slate-700">${v.mtd_bpk !== null ? formatNumber(v.mtd_bpk, 2) : '-'}</td>
+        <td class="text-right tabular-nums text-slate-700">${v.cost_per_plan !== null ? formatNumber(v.cost_per_plan, 0) : '-'}</td>
+      </tr>
+    `).join('');
+
+    tbody.querySelectorAll('tr[data-vplate]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        const pk = tr.getAttribute('data-vplate') || '';
+        state.vehicle = pk;
+        if ($('uniVehicleFilter')) $('uniVehicleFilter').value = pk;
+        switchView('daily');
+        state.page = 1;
+        applyFiltersAndRender();
+      });
+    });
+  }
+
+  function switchView(viewName) {
+    state.view = viewName;
+    document.querySelectorAll('.uni-view-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-view') === viewName);
+    });
+    $('uniDailyView')?.classList.toggle('hidden', viewName !== 'daily');
+    $('uniVehiclesView')?.classList.toggle('hidden', viewName !== 'vehicles');
+  }
+
+  function csvCell(val) {
+    const s = String(val ?? '');
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }
+
+  function exportCsv() {
+    if (!state.data) return;
+    let lines = [];
+    let filename = '';
+    const periodPart = (state.customStart && state.customEnd)
+      ? `${state.customStart}_to_${state.customEnd}`
+      : (state.month || 'latest');
+
+    if (state.view === 'vehicles') {
+      lines.push(['ทะเบียนรถ', 'CAR ID', 'สาขา', 'คนขับ', 'แผนงานทั้งหมด', 'งานเสร็จแล้ว', 'วันลง Morning Talk', 'ระยะทาง MT (กม.)', 'จำนวนบิลน้ำมัน', 'ลิตรรวม', 'ค่าน้ำมันรวม (บาท)', 'กม./ลิตร (MTD)', 'บาท/กม.', 'บาท/งาน'].join(','));
+      for (const v of state.filteredVehicles) {
+        lines.push([
+          v.plate, v.car_id, v.branch, v.driver, v.plan_count, v.plan_completed,
+          v.mt_days, v.mt_distance_km, v.fc_txns, v.fc_liters, v.fc_amount,
+          v.mtd_kml ?? '', v.mtd_bpk ?? '', v.cost_per_plan ?? '',
+        ].map(csvCell).join(','));
+      }
+      filename = `unified_vehicles_${periodPart}.csv`;
+    } else {
+      lines.push(['วันที่', 'ทะเบียนรถ', 'CAR ID', 'สาขา', 'คนขับ', 'มี Plans', 'มี Morning Talk', 'มี Fleet Card', 'งานทั้งหมด', 'งานเสร็จ', 'ไมล์เริ่ม MT', 'ไมล์สิ้นสุด MT', 'ระยะทาง MT (กม.)', 'ที่มาไมล์', 'จำนวนบิล', 'ลิตร', 'ค่าน้ำมัน (บาท)', 'กม./ลิตร MTD'].join(','));
+      for (const r of state.filteredRows) {
+        lines.push([
+          r.date, r.plate, r.car_id, r.branch, r.driver,
+          r.has_plan ? 'Y' : 'N', r.has_mt ? 'Y' : 'N', r.has_fc ? 'Y' : 'N',
+          r.plan_count, r.plan_completed,
+          r.mt_start_odo ?? '', r.mt_end_odo ?? '', r.mt_distance_km, mtSourceLabel(r.mt_source),
+          r.fc_txns, r.fc_liters, r.fc_amount, r.mtd_kml ?? '',
+        ].map(csvCell).join(','));
+      }
+      filename = `unified_daily_${periodPart}.csv`;
+    }
+
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function bindEvents() {
+    $('uniMonthSelect')?.addEventListener('change', (e) => {
+      state.month = e.target.value;
+      state.customStart = '';
+      state.customEnd = '';
+      state.vehicle = '';
+      fetchData(false);
+    });
+
+    const applyDateRange = () => {
+      const s = ($('uniStartDate')?.value || '').trim();
+      const e = ($('uniEndDate')?.value || '').trim();
+      if (!s || !e) {
+        showError('กรุณาเลือกทั้งวันเริ่มต้นและวันสิ้นสุด');
+        return;
+      }
+      state.customStart = s;
+      state.customEnd = e;
+      state.vehicle = '';
+      fetchData(false);
+    };
+
+    $('uniApplyDateBtn')?.addEventListener('click', applyDateRange);
+    [$('uniStartDate'), $('uniEndDate')].forEach((inp) => {
+      inp?.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          applyDateRange();
+        }
+      });
+    });
+
+    $('uniResetDateBtn')?.addEventListener('click', () => {
+      state.customStart = '';
+      state.customEnd = '';
+      state.vehicle = '';
+      fetchData(false);
+    });
+
+    $('uniBranchFilter')?.addEventListener('change', (e) => {
+      state.branch = e.target.value;
+      state.vehicle = '';
+      state.page = 1;
+      populateVehicleFilter();
+      applyFiltersAndRender();
+    });
+
+    $('uniVehicleFilter')?.addEventListener('change', (e) => {
+      state.vehicle = e.target.value;
+      state.page = 1;
+      applyFiltersAndRender();
+    });
+
+    $('uniMatchFilter')?.addEventListener('change', (e) => {
+      state.matchFilter = e.target.value;
+      state.page = 1;
+      applyFiltersAndRender();
+    });
+
+    $('uniSearchInput')?.addEventListener('input', debounce((e) => {
+      state.search = e.target.value || '';
+      state.page = 1;
+      applyFiltersAndRender();
+    }, 180));
+
+    $('uniRefreshBtn')?.addEventListener('click', () => fetchData(true));
+    $('uniExportCsvBtn')?.addEventListener('click', exportCsv);
+
+    $('uniPrevPageBtn')?.addEventListener('click', () => {
+      if (state.page > 1) {
+        state.page--;
+        renderDailyTable();
+      }
+    });
+    $('uniNextPageBtn')?.addEventListener('click', () => {
+      const totalPages = Math.max(1, Math.ceil(state.filteredRows.length / state.pageSize));
+      if (state.page < totalPages) {
+        state.page++;
+        renderDailyTable();
+      }
+    });
+
+    document.querySelectorAll('.uni-view-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        switchView(btn.getAttribute('data-view') || 'daily');
+      });
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    initShellControls();
+    bindEvents();
+    fetchData(false);
+  });
+})();

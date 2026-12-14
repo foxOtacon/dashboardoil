@@ -11,6 +11,8 @@ $allowedPages = [
     'persons' => 'persons.php',
     'transactions' => 'transactions.php',
     'audit' => 'audit.php',
+    'mtd' => 'mtd.php',
+    'unified' => 'unified.php',
     'import' => 'import.php',
     'duplicates' => 'duplicates.php',
 ];

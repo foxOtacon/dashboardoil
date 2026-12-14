@@ -20,7 +20,7 @@ function renderLayoutStart(array $opts): void
     $heading = htmlspecialchars($opts['heading'], ENT_QUOTES, 'UTF-8');
     $scriptPath = (string)$opts['script'];
     $hidePeriod = !empty($opts['hide_period_filter']);
-    $needsCharts = in_array($active, ['overview', 'vehicles', 'persons', 'audit'], true);
+    $needsCharts = in_array($active, ['overview', 'vehicles', 'persons', 'audit', 'mtd'], true);
     $needsSheetJs = ($active === 'import');
 
     $rootDir = dirname(__DIR__);
@@ -71,6 +71,20 @@ function renderLayoutStart(array $opts): void
                     'label' => 'สถิติเช็คน้ำมัน 4 เดือน',
                     'desc' => 'วิเคราะห์เชิงลึก & บิลผิดปกติ',
                     'icon' => '<path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/><circle cx="19" cy="9" r="1.5"/>',
+                ],
+                [
+                    'key' => 'mtd',
+                    'href' => 'mtd.php',
+                    'label' => 'ค่าเฉลี่ยสะสมรายวัน (MTD)',
+                    'desc' => 'Rolling MTD · Morning Talk',
+                    'icon' => '<path d="M3 3v18h18"/><path d="M7 15c2-4 4-6 7-6s4-2 6-5"/><circle cx="14" cy="9" r="1.5"/><circle cx="20" cy="4" r="1.5"/>',
+                ],
+                [
+                    'key' => 'unified',
+                    'href' => 'unified.php',
+                    'label' => 'รวมข้อมูลทุกตาราง',
+                    'desc' => 'Plans + Morning Talk + Fleet Card',
+                    'icon' => '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/>',
                 ],
             ],
         ],

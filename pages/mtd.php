@@ -216,6 +216,18 @@ renderLayoutStart([
     </div>
     <span id="mtdVehicleCountBadge" class="tag-chip">0 คัน</span>
   </div>
+  <!-- Legend for Odometer Data Quality -->
+  <div class="px-5 py-2.5 bg-slate-50/70 border-b border-slate-100 flex items-center gap-2 flex-wrap text-[11px] text-slate-600">
+    <span class="font-semibold text-slate-700">คำอธิบายคุณภาพข้อมูลไมล์:</span>
+    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 font-medium">ไมล์ครบ</span>
+    <span class="text-slate-400">มีเริ่ม–สิ้นสุดครบ</span>
+    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200/80 font-medium">ใช้วันถัดไป (FB)</span>
+    <span class="text-slate-400">ไม่มีสิ้นสุด ใช้ไมล์เริ่มวันถัดไปแทน</span>
+    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200/80 font-medium">รอไมล์สิ้นสุด</span>
+    <span class="text-slate-400">กรอกแค่ไมล์เริ่ม</span>
+    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200/80 font-medium">ไมล์ผิดปกติ</span>
+    <span class="text-slate-400">ติดลบ / เป็น 0 / กระโดด &gt; 1,500 กม.</span>
+  </div>
   <div class="overflow-x-auto">
     <table class="data-table">
       <thead>

@@ -612,10 +612,10 @@
           ? `<span class="font-semibold text-slate-700">${d.active_vehicles} คัน</span>`
           : '<span class="text-slate-400">-</span>';
         const badges = [];
-        if (d.direct_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[11px] font-medium">ตรง ${d.direct_count}</span>`);
-        if (d.fallback_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 text-[11px] font-medium">FB ${d.fallback_count}</span>`);
-        if (d.pending_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[11px] font-medium">รอ ${d.pending_count}</span>`);
-        if (d.invalid_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 text-[11px] font-medium">ผิด ${d.invalid_count}</span>`);
+        if (d.direct_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/70 text-[11px] font-medium" title="มีเลขไมล์เริ่มและสิ้นสุดครบ">ไมล์ครบ ${d.direct_count}</span>`);
+        if (d.fallback_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200/70 text-[11px] font-medium" title="ใช้ไมล์เริ่มวันถัดไปคำนวณแทน (Fallback)">วันถัดไป ${d.fallback_count}</span>`);
+        if (d.pending_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200/70 text-[11px] font-medium" title="กรอกแค่ไมล์เริ่ม ยังไม่มีไมล์สิ้นสุด">รอสิ้นสุด ${d.pending_count}</span>`);
+        if (d.invalid_count > 0) badges.push(`<span class="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200/70 text-[11px] font-medium" title="เลขไมล์ติดลบ เป็น 0 หรือกระโดดเกิน 1,500 กม./วัน">ผิดปกติ ${d.invalid_count}</span>`);
         srcCell = badges.length ? `<div class="flex items-center justify-center gap-1 flex-wrap">${badges.join('')}</div>` : '<span class="text-slate-400">-</span>';
       }
 
@@ -760,10 +760,25 @@
       const g = gradeInfo(v.mtd_kml);
       const isSelected = state.vehicle === v.plate_key;
       const isNoFuel = v.total_km > 0 && v.total_liters <= 0;
-      const qParts = [`ตรง ${v.direct_days}`];
-      if (v.fallback_days > 0) qParts.push(`FB ${v.fallback_days}`);
-      if (v.pending_days > 0) qParts.push(`รอ ${v.pending_days}`);
-      if (v.invalid_days > 0) qParts.push(`ผิด ${v.invalid_days}`);
+      const qBadges = [];
+      if (v.direct_days > 0) {
+        qBadges.push(`<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80" title="มีเลขไมล์เริ่มและสิ้นสุดครบถ้วน ${v.direct_days} วัน">ไมล์ครบ ${v.direct_days}</span>`);
+      }
+      if (v.fallback_days > 0) {
+        qBadges.push(`<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-50 text-sky-700 border border-sky-200/80" title="ไม่ได้กรอกไมล์สิ้นสุด ระบบใช้ไมล์เริ่มวันถัดไปคำนวณแทน ${v.fallback_days} วัน">ใช้วันถัดไป ${v.fallback_days}</span>`);
+      }
+      if (v.pending_days > 0) {
+        qBadges.push(`<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200/80" title="กรอกเฉพาะไมล์เริ่ม ยังไม่มีไมล์สิ้นสุดหรือข้อมูลวันถัดไป ${v.pending_days} วัน">รอไมล์สิ้นสุด ${v.pending_days}</span>`);
+      }
+      if (v.invalid_days > 0) {
+        qBadges.push(`<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200/80" title="เลขไมล์ติดลบ เป็น 0 หรือกระโดดเกิน 1,500 กม./วัน (ตัดออกไม่นับระยะทาง) ${v.invalid_days} วัน">ไมล์ผิดปกติ ${v.invalid_days}</span>`);
+      }
+      const usableDays = Number(v.direct_days || 0) + Number(v.fallback_days || 0);
+      const totalLogged = Number(v.days_logged || 0);
+      const qualityPct = totalLogged > 0 ? Math.round((usableDays / totalLogged) * 100) : 0;
+      const qualityHtml = qBadges.length > 0
+        ? `<div class="flex items-center justify-center gap-1 flex-wrap">${qBadges.join('')}</div><div class="text-[10px] text-slate-400 mt-0.5">คำนวณได้ ${usableDays}/${totalLogged} วัน (${qualityPct}%)</div>`
+        : '<span class="text-slate-400">-</span>';
 
       return `
         <tr class="cursor-pointer transition-colors ${isSelected ? 'bg-emerald-50/70' : (isNoFuel ? 'bg-slate-50/50 text-slate-500 hover:bg-slate-100/60' : 'hover:bg-slate-50/80')}" data-plate="${escapeHtml(v.plate_key)}">
@@ -787,7 +802,7 @@
                 : '<span class="text-xs text-slate-400">-</span>')}
           </td>
           <td class="text-center tabular-nums text-slate-700">${v.mtd_bpk !== null ? formatNumber(v.mtd_bpk, 2) : '-'}</td>
-          <td class="text-center text-[11px] text-slate-500">${escapeHtml(qParts.join(' · '))}</td>
+          <td class="text-center">${qualityHtml}</td>
         </tr>
       `;
     }).join('');

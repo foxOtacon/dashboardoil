@@ -8,16 +8,49 @@
     }
   },
   "rewrites": [
-    { "source": "/", "destination": "/api/router.php?page=index" },
-    { "source": "/index.php", "destination": "/api/router.php?page=index" },
-    { "source": "/vehicles.php", "destination": "/api/router.php?page=vehicles" },
-    { "source": "/fuel_estimate.php", "destination": "/api/router.php?page=fuel_estimate" },
-    { "source": "/persons.php", "destination": "/api/router.php?page=persons" },
-    { "source": "/transactions.php", "destination": "/api/router.php?page=transactions" },
-    { "source": "/audit.php", "destination": "/api/router.php?page=audit" },
-    { "source": "/mtd.php", "destination": "/api/router.php?page=mtd" },
-    { "source": "/unified.php", "destination": "/api/router.php?page=unified" },
-    { "source": "/import.php", "destination": "/api/router.php?page=import" },
-    { "source": "/duplicates.php", "destination": "/api/router.php?page=duplicates" }
+    {
+      "source": "/",
+      "destination": "/api/router.php?page=index"
+    },
+    {
+      "source": "/index.php",
+      "destination": "/api/router.php?page=index"
+    },
+    {
+      "source": "/vehicles.php",
+      "destination": "/api/router.php?page=vehicles"
+    },
+    {
+      "source": "/fuel_estimate.php",
+      "destination": "/api/router.php?page=fuel_estimate"
+    },
+    {
+      "source": "/persons.php",
+      "destination": "/api/router.php?page=persons"
+    },
+    {
+      "source": "/transactions.php",
+      "destination": "/api/router.php?page=transactions"
+    },
+    {
+      "source": "/audit.php",
+      "destination": "/api/router.php?page=audit"
+    },
+    {
+      "source": "/mtd.php",
+      "destination": "/api/router.php?page=mtd"
+    },
+    {
+      "source": "/unified.php",
+      "destination": "/api/router.php?page=unified"
+    },
+    {
+      "source": "/import.php",
+      "destination": "/api/router.php?page=import"
+    },
+    {
+      "source": "/duplicates.php",
+      "destination": "/api/router.php?page=duplicates"
+    }
   ]
 }

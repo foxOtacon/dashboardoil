@@ -5,6 +5,7 @@
 README.md
 /index.php
 /vehicles.php
+/fuel_estimate.php
 /persons.php
 /transactions.php
 /import.php

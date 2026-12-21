@@ -19,13 +19,15 @@
     branch: '',
     vehicle: '',
     matchFilter: 'all',
+    alertType: 'all',
     search: '',
-    view: 'daily', // 'daily' | 'vehicles'
+    view: 'daily', // 'daily' | 'vehicles' | 'alerts'
     page: 1,
     pageSize: 30,
     data: null,
     filteredRows: [],
     filteredVehicles: [],
+    filteredAlerts: [],
   };
 
   function setLoading(isLoading) {
@@ -220,8 +222,20 @@
       return true;
     });
 
+    const filteredAlerts = (data.alerts || []).filter((a) => {
+      if (state.branch && a.branch !== state.branch) return false;
+      if (state.vehicle && a.plate_key !== state.vehicle) return false;
+      if (state.alertType !== 'all' && a.type !== state.alertType) return false;
+      if (q) {
+        const hay = `${a.date} ${a.plate} ${a.branch} ${a.driver} ${a.title} ${a.detail}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
     state.filteredRows = filteredRows;
     state.filteredVehicles = filteredVehicles;
+    state.filteredAlerts = filteredAlerts;
 
     const maxPage = Math.max(1, Math.ceil(filteredRows.length / state.pageSize));
     if (state.page > maxPage) state.page = maxPage;
@@ -230,6 +244,7 @@
     renderTabCounts();
     renderDailyTable();
     renderVehiclesTable();
+    renderAlertsTable();
   }
 
   function renderKpis(rows) {
@@ -285,6 +300,30 @@
   function renderTabCounts() {
     if ($('uniTabDailyCnt')) $('uniTabDailyCnt').textContent = formatNumber(state.filteredRows.length);
     if ($('uniTabVehCnt')) $('uniTabVehCnt').textContent = formatNumber(state.filteredVehicles.length);
+    if ($('uniTabAlertCnt')) $('uniTabAlertCnt').textContent = formatNumber(state.filteredAlerts.length);
+  }
+
+  function cycleStatusBadge(r) {
+    if (r.cycle_status === 'calculated' && r.cycle_daily_kml !== null) {
+      const tip = `รอบที่ ${r.cycle_no}: ${formatNumber(r.mt_distance_km, 0)} กม. ÷ ${formatNumber(r.allocated_liters, 2)} ล./วัน = ${formatNumber(r.cycle_daily_kml, 2)} กม./ล.`;
+      return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold ${gradeCls(r.cycle_daily_kml)}" title="${escapeHtml(tip)}">${formatNumber(r.cycle_daily_kml, 2)}</span>`;
+    }
+    switch (r.cycle_status) {
+      case 'excluded_no_plan':
+        return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-500" title="วันนั้นไม่มีแผนงานใน ser_plans จึงไม่นำมาคำนวณ">ไม่นับ (ไม่มีงาน)</span>';
+      case 'missing_mt':
+        return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200/80" title="มีแผนงานแต่ไม่มีบันทึก Morning Talk">ขาด Morning Talk</span>';
+      case 'missing_mt_end':
+        return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200/80" title="มี Morning Talk แต่ยังไม่มีเลขไมล์สิ้นสุด">รอไมล์สิ้นสุด</span>';
+      case 'invalid_mt_odo':
+        return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200/80" title="เลขไมล์ Morning Talk ผิดปกติ">ไมล์ผิดปกติ</span>';
+      case 'before_first_refuel':
+        return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200/80" title="อยู่ก่อนวันเติมน้ำมันครั้งแรกในช่วงที่เลือก">ก่อนวันเติมแรก</span>';
+      case 'cycle_no_plans':
+        return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200/80" title="เติมน้ำมันแต่ไม่มีวันวิ่งงานใน ser_plans ตลอดรอบนี้">ไม่มีงานในรอบ</span>';
+      default:
+        return '<span class="text-slate-300">-</span>';
+    }
   }
 
   function renderDailyTable() {
@@ -325,6 +364,12 @@
         mtOdoHtml = `<span class="font-mono text-xs text-slate-700">${formatNumber(r.mt_start_odo, 0)} → ${endTxt}</span>`;
       }
 
+      let allocHtml = '<span class="text-slate-300">-</span>';
+      if (r.allocated_liters !== null && r.allocated_liters !== undefined) {
+        const cycTip = `รอบที่ ${r.cycle_no}: เติม ${formatNumber(r.cycle_liters, 2)} ล. ÷ ${r.cycle_working_days} วันวิ่งงาน (${formatThaiDate(r.cycle_start)} – ${formatThaiDate(r.cycle_end)})`;
+        allocHtml = `<span class="font-semibold text-sky-700" title="${escapeHtml(cycTip)}">${formatNumber(r.allocated_liters, 2)}</span><div class="text-[10px] text-slate-400">รอบ ${r.cycle_no} (${r.cycle_working_days} วัน)</div>`;
+      }
+
       return `
         <tr class="cursor-pointer hover:bg-slate-50/80 transition-colors" data-key="${escapeHtml(r.key)}">
           <td class="whitespace-nowrap font-medium text-slate-800">${escapeHtml(formatThaiDate(r.date))}</td>
@@ -341,12 +386,8 @@
           <td class="text-center whitespace-nowrap">${mtOdoHtml}</td>
           <td class="text-right tabular-nums ${r.mt_distance_km > 0 ? 'font-semibold text-emerald-700' : 'text-slate-300'}">${r.mt_distance_km > 0 ? formatNumber(r.mt_distance_km, 0) : '-'}</td>
           <td class="text-right tabular-nums ${r.fc_liters > 0 ? 'font-medium text-slate-800' : 'text-slate-300'}">${r.fc_liters > 0 ? formatNumber(r.fc_liters, 2) : '-'}</td>
-          <td class="text-right tabular-nums ${r.fc_amount > 0 ? 'font-medium text-slate-800' : 'text-slate-300'}">${r.fc_amount > 0 ? formatNumber(r.fc_amount, 2) : '-'}</td>
-          <td class="text-center tabular-nums">
-            ${r.mtd_kml !== null
-              ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${gradeCls(r.mtd_kml)}">${formatNumber(r.mtd_kml, 2)}</span>`
-              : '<span class="text-slate-300">-</span>'}
-          </td>
+          <td class="text-right tabular-nums whitespace-nowrap">${allocHtml}</td>
+          <td class="text-center tabular-nums whitespace-nowrap">${cycleStatusBadge(r)}</td>
         </tr>
       `;
     }).join('');
@@ -440,7 +481,36 @@
       </div>
     `;
 
-    openModal(title, subtitle, `<div class="space-y-3">${mtHtml}${fcHtml}${plHtml}</div>`);
+    // Section 0: Refuel-Cycle Allocation Formula
+    let cycleBoxHtml = '';
+    if (r.cycle_no !== null && r.allocated_liters !== null) {
+      const kmlLine = r.cycle_daily_kml !== null
+        ? `<strong>${formatNumber(r.mt_distance_km, 0)} กม. ÷ ${formatNumber(r.allocated_liters, 2)} ล./วัน = ${formatNumber(r.cycle_daily_kml, 2)} กม./ลิตร</strong>`
+        : `<span class="text-rose-700 font-semibold">ยังคำนวณ กม./ลิตร ไม่ได้ (${escapeHtml(r.cycle_status)})</span>`;
+      cycleBoxHtml = `
+        <div class="rounded-xl border border-sky-200/90 bg-sky-50/60 p-3.5 text-xs space-y-1">
+          <div class="font-semibold text-sky-900 flex items-center justify-between gap-2 flex-wrap">
+            <span>สูตรรอบเติมน้ำมัน (รอบที่ ${r.cycle_no}: ${escapeHtml(formatThaiDate(r.cycle_start))} – ${escapeHtml(formatThaiDate(r.cycle_end))})</span>
+            <span class="px-2 py-0.5 rounded-full bg-white text-sky-700 border border-sky-200">${r.cycle_closed ? 'ปิดรอบแล้ว' : 'รอบยังไม่ปิด'}</span>
+          </div>
+          <div class="text-sky-950 font-mono text-[11px]">
+            ลิตรเฉลี่ย/วัน = ${formatNumber(r.cycle_liters, 2)} ลิตร ÷ ${r.cycle_working_days} วันวิ่งงาน (ser_plans) = <strong>${formatNumber(r.allocated_liters, 2)} ลิตร/วัน</strong>
+          </div>
+          <div class="text-sky-950 font-mono text-[11px]">
+            กม./ลิตร วันนี้ = ${kmlLine}
+          </div>
+        </div>
+      `;
+    } else {
+      cycleBoxHtml = `
+        <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs flex items-center justify-between gap-2">
+          <span class="text-slate-600 font-medium">สถานะการคำนวณสูตรรอบเติมน้ำมัน:</span>
+          ${cycleStatusBadge(r)}
+        </div>
+      `;
+    }
+
+    openModal(title, subtitle, `<div class="space-y-3">${cycleBoxHtml}${mtHtml}${fcHtml}${plHtml}</div>`);
   }
 
   function renderVehiclesTable() {
@@ -490,6 +560,47 @@
     });
   }
 
+  function renderAlertsTable() {
+    const tbody = $('uniAlertsBody');
+    const summaryEl = $('uniAlertSummaryText');
+    const list = state.filteredAlerts;
+    if (summaryEl) summaryEl.textContent = `${formatNumber(list.length)} รายการแจ้งเตือน`;
+    if (!tbody) return;
+
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-state">ไม่พบข้อมูลไม่ครบตามเงื่อนไขที่กรอง</td></tr>';
+      return;
+    }
+
+    const sevCls = (sev) => {
+      if (sev === 'high') return 'bg-rose-50 text-rose-700 border border-rose-200/80';
+      if (sev === 'warn') return 'bg-amber-50 text-amber-800 border border-amber-200/80';
+      return 'bg-sky-50 text-sky-700 border border-sky-200/80';
+    };
+
+    tbody.innerHTML = list.map((a) => `
+      <tr class="cursor-pointer hover:bg-slate-50/80 transition-colors" data-akey="${escapeHtml(a.key)}">
+        <td class="whitespace-nowrap font-medium text-slate-800">${escapeHtml(formatThaiDate(a.date))}</td>
+        <td>
+          <div class="font-semibold text-slate-900">${escapeHtml(a.plate)} <span class="text-[11px] font-normal text-slate-400">(${escapeHtml(a.branch)})</span></div>
+          <div class="text-[11px] text-slate-400">${escapeHtml(a.driver)}</div>
+        </td>
+        <td class="whitespace-nowrap">
+          <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${sevCls(a.severity)}">${escapeHtml(a.title)}</span>
+        </td>
+        <td class="text-xs text-slate-600">${escapeHtml(a.detail)}</td>
+      </tr>
+    `).join('');
+
+    tbody.querySelectorAll('tr[data-akey]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        const key = tr.getAttribute('data-akey');
+        const row = (state.data?.rows || []).find((x) => x.key === key);
+        if (row) openUnifiedDetailModal(row);
+      });
+    });
+  }
+
   function switchView(viewName) {
     state.view = viewName;
     document.querySelectorAll('.uni-view-tab').forEach((btn) => {
@@ -497,6 +608,7 @@
     });
     $('uniDailyView')?.classList.toggle('hidden', viewName !== 'daily');
     $('uniVehiclesView')?.classList.toggle('hidden', viewName !== 'vehicles');
+    $('uniAlertsView')?.classList.toggle('hidden', viewName !== 'alerts');
   }
 
   function csvCell(val) {
@@ -512,7 +624,13 @@
       ? `${state.customStart}_to_${state.customEnd}`
       : (state.month || 'latest');
 
-    if (state.view === 'vehicles') {
+    if (state.view === 'alerts') {
+      lines.push(['วันที่', 'ทะเบียนรถ', 'สาขา', 'คนขับ', 'ระดับ', 'ประเภทข้อมูลไม่ครบ', 'รายละเอียด'].join(','));
+      for (const a of state.filteredAlerts) {
+        lines.push([a.date, a.plate, a.branch, a.driver, a.severity, a.title, a.detail].map(csvCell).join(','));
+      }
+      filename = `unified_alerts_${periodPart}.csv`;
+    } else if (state.view === 'vehicles') {
       lines.push(['ทะเบียนรถ', 'CAR ID', 'สาขา', 'คนขับ', 'แผนงานทั้งหมด', 'งานเสร็จแล้ว', 'วันลง Morning Talk', 'ระยะทาง MT (กม.)', 'จำนวนบิลน้ำมัน', 'ลิตรรวม', 'ค่าน้ำมันรวม (บาท)', 'กม./ลิตร (MTD)', 'บาท/กม.', 'บาท/งาน'].join(','));
       for (const v of state.filteredVehicles) {
         lines.push([
@@ -523,14 +641,15 @@
       }
       filename = `unified_vehicles_${periodPart}.csv`;
     } else {
-      lines.push(['วันที่', 'ทะเบียนรถ', 'CAR ID', 'สาขา', 'คนขับ', 'มี Plans', 'มี Morning Talk', 'มี Fleet Card', 'งานทั้งหมด', 'งานเสร็จ', 'ไมล์เริ่ม MT', 'ไมล์สิ้นสุด MT', 'ระยะทาง MT (กม.)', 'ที่มาไมล์', 'จำนวนบิล', 'ลิตร', 'ค่าน้ำมัน (บาท)', 'กม./ลิตร MTD'].join(','));
+      lines.push(['วันที่', 'ทะเบียนรถ', 'CAR ID', 'สาขา', 'คนขับ', 'มี Plans', 'มี Morning Talk', 'มี Fleet Card', 'งานทั้งหมด', 'งานเสร็จ', 'ไมล์เริ่ม MT', 'ไมล์สิ้นสุด MT', 'ระยะทาง MT (กม.)', 'ที่มาไมล์', 'เติมจริง (ลิตร)', 'รอบเติมที่', 'วันวิ่งงานในรอบ', 'ลิตรเฉลี่ย/วัน', 'กม./ลิตร (รอบเติม)', 'สถานะสูตร'].join(','));
       for (const r of state.filteredRows) {
         lines.push([
           r.date, r.plate, r.car_id, r.branch, r.driver,
           r.has_plan ? 'Y' : 'N', r.has_mt ? 'Y' : 'N', r.has_fc ? 'Y' : 'N',
           r.plan_count, r.plan_completed,
           r.mt_start_odo ?? '', r.mt_end_odo ?? '', r.mt_distance_km, mtSourceLabel(r.mt_source),
-          r.fc_txns, r.fc_liters, r.fc_amount, r.mtd_kml ?? '',
+          r.fc_liters, r.cycle_no ?? '', r.cycle_working_days || '', r.allocated_liters ?? '',
+          r.cycle_daily_kml ?? '', r.cycle_status,
         ].map(csvCell).join(','));
       }
       filename = `unified_daily_${periodPart}.csv`;
@@ -632,6 +751,15 @@
     document.querySelectorAll('.uni-view-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         switchView(btn.getAttribute('data-view') || 'daily');
+      });
+    });
+
+    document.querySelectorAll('.uni-alert-filter').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.uni-alert-filter').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.alertType = btn.getAttribute('data-atype') || 'all';
+        applyFiltersAndRender();
       });
     });
   }

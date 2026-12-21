@@ -20,7 +20,7 @@ function renderLayoutStart(array $opts): void
     $heading = htmlspecialchars($opts['heading'], ENT_QUOTES, 'UTF-8');
     $scriptPath = (string)$opts['script'];
     $hidePeriod = !empty($opts['hide_period_filter']);
-    $needsCharts = in_array($active, ['overview', 'vehicles', 'persons', 'audit', 'mtd'], true);
+    $needsCharts = in_array($active, ['overview', 'vehicles', 'fuel_estimate', 'persons', 'audit', 'mtd'], true);
     $needsSheetJs = ($active === 'import');
 
     $rootDir = dirname(__DIR__);
@@ -50,6 +50,13 @@ function renderLayoutStart(array $opts): void
                     'label' => 'วิเคราะห์รายคัน',
                     'desc' => 'วงเงินบัตร & คุ้มค่างานบริการ',
                     'icon' => '<path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/><circle cx="7" cy="17" r="2"/><path d="M9 17h6"/><circle cx="17" cy="17" r="2"/>',
+                ],
+                [
+                    'key' => 'fuel_estimate',
+                    'href' => 'fuel_estimate.php',
+                    'label' => 'คำนวณค่าเฉลี่ยมาตรฐาน',
+                    'desc' => 'กรอก กม./ลิตร เอง & เทียบเติมจริง',
+                    'icon' => '<rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="10" y2="10"/><line x1="14" y1="10" x2="16" y2="10"/><line x1="8" y1="14" x2="10" y2="14"/><line x1="14" y1="14" x2="16" y2="14"/><line x1="8" y1="18" x2="16" y2="18"/>',
                 ],
                 [
                     'key' => 'persons',

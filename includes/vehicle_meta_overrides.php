@@ -48,6 +48,32 @@ final class VehicleMetaStore
     }
 
     /**
+     * ตรวจสอบและปรับรูปแบบอัตราสิ้นเปลืองมาตรฐาน (กม./ลิตร)
+     * รองรับค่าระหว่าง 0.1 ถึง 100 กม./ลิตร (null หากไม่กรอกหรือลบค่า)
+     *
+     * @param mixed $raw
+     */
+    public static function normalizeStdKml($raw): ?float
+    {
+        if ($raw === null) {
+            return null;
+        }
+        $s = trim((string)$raw);
+        if ($s === '' || $s === '-') {
+            return null;
+        }
+        $s = str_replace(',', '', $s);
+        if (!is_numeric($s)) {
+            throw new InvalidArgumentException('อัตราสิ้นเปลืองมาตรฐานต้องเป็นตัวเลขเท่านั้น');
+        }
+        $num = (float)$s;
+        if ($num <= 0.0 || $num > 100.0) {
+            throw new InvalidArgumentException('อัตราสิ้นเปลืองมาตรฐานต้องอยู่ระหว่าง 0.1 ถึง 100 กม./ลิตร');
+        }
+        return round($num, 2);
+    }
+
+    /**
      * แปลงข้อความอายุรถเป็นตัวเลข (หน่วยปี) สำหรับใช้เรียงลำดับในตาราง
      */
     public static function parseAgeSortValue(string $ageText): ?float
@@ -144,7 +170,7 @@ final class VehicleMetaStore
     }
 
     /**
-     * @return array<string, array{plate_key: string, plate: string, vehicle_age: string, updated_at: string}>
+     * @return array<string, array{plate_key: string, plate: string, vehicle_age: string, std_km_per_liter: ?float, updated_at: string}>
      */
     public static function loadAll(?DatabaseClient $db = null): array
     {
@@ -153,26 +179,34 @@ final class VehicleMetaStore
             try {
                 $client = $db ?? DatabaseClient::fromConfig(dirname(__DIR__) . '/config.php');
                 $rows = $client->selectAll($table, [
-                    'select' => 'plate_key,plate,vehicle_age,updated_at',
+                    'select' => 'plate_key,plate,vehicle_age,std_km_per_liter,updated_at',
                 ], 1000, 10);
                 $map = [];
                 foreach ($rows as $row) {
                     $pk = self::normalizePlateKey((string)($row['plate_key'] ?? ''));
                     $age = self::normalizeAgeText((string)($row['vehicle_age'] ?? ''));
-                    if ($pk === '' || $age === '') {
+                    $stdKml = null;
+                    if (isset($row['std_km_per_liter']) && $row['std_km_per_liter'] !== '' && is_numeric($row['std_km_per_liter'])) {
+                        $val = (float)$row['std_km_per_liter'];
+                        if ($val > 0.0 && $val <= 100.0) {
+                            $stdKml = round($val, 2);
+                        }
+                    }
+                    if ($pk === '' || ($age === '' && $stdKml === null)) {
                         continue;
                     }
                     $map[$pk] = [
                         'plate_key' => $pk,
                         'plate' => trim((string)($row['plate'] ?? $pk)),
                         'vehicle_age' => $age,
+                        'std_km_per_liter' => $stdKml,
                         'updated_at' => trim((string)($row['updated_at'] ?? '')),
                     ];
                 }
                 self::$storageMode = 'database';
                 return $map;
             } catch (Throwable $e) {
-                // fallback ไปที่ไฟล์
+                // fallback ไปที่ไฟล์ (หรือกรณีตารางยังไม่มีคอลัมน์ std_km_per_liter)
             }
         }
 
@@ -180,7 +214,7 @@ final class VehicleMetaStore
     }
 
     /**
-     * @return array<string, array{plate_key: string, plate: string, vehicle_age: string, updated_at: string}>
+     * @return array<string, array{plate_key: string, plate: string, vehicle_age: string, std_km_per_liter: ?float, updated_at: string}>
      */
     private static function loadFromFile(): array
     {
@@ -217,13 +251,21 @@ final class VehicleMetaStore
                 }
                 $pk = self::normalizePlateKey((string)($item['plate_key'] ?? ''));
                 $age = self::normalizeAgeText((string)($item['vehicle_age'] ?? ''));
-                if ($pk === '' || $age === '') {
+                $stdKml = null;
+                if (isset($item['std_km_per_liter']) && $item['std_km_per_liter'] !== '' && is_numeric($item['std_km_per_liter'])) {
+                    $val = (float)$item['std_km_per_liter'];
+                    if ($val > 0.0 && $val <= 100.0) {
+                        $stdKml = round($val, 2);
+                    }
+                }
+                if ($pk === '' || ($age === '' && $stdKml === null)) {
                     continue;
                 }
                 $map[$pk] = [
                     'plate_key' => $pk,
                     'plate' => trim((string)($item['plate'] ?? $pk)),
                     'vehicle_age' => $age,
+                    'std_km_per_liter' => $stdKml,
                     'updated_at' => trim((string)($item['updated_at'] ?? '')),
                 ];
             }
@@ -233,9 +275,45 @@ final class VehicleMetaStore
     }
 
     /**
-     * บันทึกหรือลบอายุรถสำหรับ 1 ทะเบียน
+     * บันทึก map ลงไฟล์ JSON แบบ atomic
      *
-     * @return array{storage: string, plate_key: string, plate: string, vehicle_age: string, vehicle_age_sort: ?float}
+     * @param array<string, array{plate_key: string, plate: string, vehicle_age: string, std_km_per_liter: ?float, updated_at: string}> $map
+     */
+    private static function writeToFile(array $map, string $now): string
+    {
+        $target = self::resolveFileTarget();
+        self::$storageMode = $target['mode'];
+        $path = $target['path'];
+
+        $payload = json_encode([
+            'version' => 2,
+            'updated_at' => $now,
+            'items' => $map,
+        ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+
+        if ($payload === false) {
+            throw new RuntimeException('ไม่สามารถแปลงข้อมูลรถเป็น JSON ได้');
+        }
+
+        $tmp = $path . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
+        if (@file_put_contents($tmp, $payload, LOCK_EX) === false) {
+            throw new RuntimeException('ไม่สามารถบันทึกไฟล์ข้อมูลรถได้ กรุณาตรวจสอบสิทธิ์โฟลเดอร์ data/');
+        }
+        if (!@rename($tmp, $path)) {
+            @unlink($path);
+            if (!@rename($tmp, $path)) {
+                @unlink($tmp);
+                throw new RuntimeException('ไม่สามารถแทนที่ไฟล์ข้อมูลรถได้');
+            }
+        }
+
+        return $target['mode'];
+    }
+
+    /**
+     * บันทึกหรือลบอายุรถสำหรับ 1 ทะเบียน (คงค่า std_km_per_liter เดิมไว้)
+     *
+     * @return array{storage: string, plate_key: string, plate: string, vehicle_age: string, vehicle_age_sort: ?float, std_km_per_liter: ?float}
      */
     public static function saveVehicleAge(string $plateKey, string $plate, ?string $rawAge, ?DatabaseClient $db = null): array
     {
@@ -247,17 +325,21 @@ final class VehicleMetaStore
         $age = self::normalizeAgeText($rawAge);
         $now = date('Y-m-d H:i:s');
 
+        $existing = self::loadAll($db);
+        $prevStdKml = $existing[$pk]['std_km_per_liter'] ?? null;
+
         $table = self::getConfiguredTable();
         if ($table !== '') {
             try {
                 $client = $db ?? DatabaseClient::fromConfig(dirname(__DIR__) . '/config.php');
-                if ($age === '') {
+                if ($age === '' && $prevStdKml === null) {
                     $client->delete($table, ['plate_key' => 'eq.' . $pk], false);
                 } else {
                     $row = [
                         'plate_key' => $pk,
                         'plate' => $plateClean,
                         'vehicle_age' => $age,
+                        'std_km_per_liter' => $prevStdKml,
                         'updated_at' => $now,
                     ];
                     try {
@@ -277,6 +359,7 @@ final class VehicleMetaStore
                     'plate' => $plateClean,
                     'vehicle_age' => $age,
                     'vehicle_age_sort' => self::parseAgeSortValue($age),
+                    'std_km_per_liter' => $prevStdKml,
                 ];
             } catch (Throwable $e) {
                 // fallback ไปที่ไฟล์
@@ -284,49 +367,214 @@ final class VehicleMetaStore
         }
 
         $map = self::loadFromFile();
-        if ($age === '') {
+        $filePrevStdKml = $map[$pk]['std_km_per_liter'] ?? $prevStdKml;
+        if ($age === '' && $filePrevStdKml === null) {
             unset($map[$pk]);
         } else {
             $map[$pk] = [
                 'plate_key' => $pk,
                 'plate' => $plateClean,
                 'vehicle_age' => $age,
+                'std_km_per_liter' => $filePrevStdKml,
                 'updated_at' => $now,
             ];
         }
 
-        $target = self::resolveFileTarget();
-        self::$storageMode = $target['mode'];
-        $path = $target['path'];
-
-        $payload = json_encode([
-            'version' => 1,
-            'updated_at' => $now,
-            'items' => $map,
-        ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
-
-        if ($payload === false) {
-            throw new RuntimeException('ไม่สามารถแปลงข้อมูลอายุรถเป็น JSON ได้');
-        }
-
-        $tmp = $path . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
-        if (@file_put_contents($tmp, $payload, LOCK_EX) === false) {
-            throw new RuntimeException('ไม่สามารถบันทึกไฟล์ข้อมูลอายุรถได้ กรุณาตรวจสอบสิทธิ์โฟลเดอร์ data/');
-        }
-        if (!@rename($tmp, $path)) {
-            @unlink($path);
-            if (!@rename($tmp, $path)) {
-                @unlink($tmp);
-                throw new RuntimeException('ไม่สามารถแทนที่ไฟล์ข้อมูลอายุรถได้');
-            }
-        }
+        $mode = self::writeToFile($map, $now);
 
         return [
-            'storage' => $target['mode'],
+            'storage' => $mode,
             'plate_key' => $pk,
             'plate' => $plateClean,
             'vehicle_age' => $age,
             'vehicle_age_sort' => self::parseAgeSortValue($age),
+            'std_km_per_liter' => $filePrevStdKml,
+        ];
+    }
+
+    /**
+     * บันทึกหรือลบอัตราสิ้นเปลืองมาตรฐาน (กม./ลิตร) สำหรับ 1 ทะเบียน (คงค่า vehicle_age เดิมไว้)
+     *
+     * @param mixed $rawStdKml
+     * @return array{storage: string, plate_key: string, plate: string, vehicle_age: string, std_km_per_liter: ?float}
+     */
+    public static function saveStdKml(string $plateKey, string $plate, $rawStdKml, ?DatabaseClient $db = null): array
+    {
+        $pk = self::normalizePlateKey($plateKey);
+        if ($pk === '') {
+            throw new InvalidArgumentException('ไม่พบข้อมูลทะเบียนรถ (plate_key)');
+        }
+        $plateClean = trim($plate) !== '' ? trim($plate) : $pk;
+        $stdKml = self::normalizeStdKml($rawStdKml);
+        $now = date('Y-m-d H:i:s');
+
+        $existing = self::loadAll($db);
+        $prevAge = (string)($existing[$pk]['vehicle_age'] ?? '');
+
+        $table = self::getConfiguredTable();
+        if ($table !== '') {
+            try {
+                $client = $db ?? DatabaseClient::fromConfig(dirname(__DIR__) . '/config.php');
+                if ($stdKml === null && $prevAge === '') {
+                    $client->delete($table, ['plate_key' => 'eq.' . $pk], false);
+                } else {
+                    $row = [
+                        'plate_key' => $pk,
+                        'plate' => $plateClean,
+                        'vehicle_age' => $prevAge,
+                        'std_km_per_liter' => $stdKml,
+                        'updated_at' => $now,
+                    ];
+                    try {
+                        $client->upsert($table, [$row], false, false);
+                    } catch (RuntimeException $e) {
+                        if ($e->getCode() === 403) {
+                            $client->upsert($table, [$row], false, false, true);
+                        } else {
+                            throw $e;
+                        }
+                    }
+                }
+                self::$storageMode = 'database';
+                return [
+                    'storage' => 'database',
+                    'plate_key' => $pk,
+                    'plate' => $plateClean,
+                    'vehicle_age' => $prevAge,
+                    'std_km_per_liter' => $stdKml,
+                ];
+            } catch (Throwable $e) {
+                // fallback ไปที่ไฟล์
+            }
+        }
+
+        $map = self::loadFromFile();
+        $filePrevAge = (string)($map[$pk]['vehicle_age'] ?? $prevAge);
+        if ($stdKml === null && $filePrevAge === '') {
+            unset($map[$pk]);
+        } else {
+            $map[$pk] = [
+                'plate_key' => $pk,
+                'plate' => $plateClean,
+                'vehicle_age' => $filePrevAge,
+                'std_km_per_liter' => $stdKml,
+                'updated_at' => $now,
+            ];
+        }
+
+        $mode = self::writeToFile($map, $now);
+
+        return [
+            'storage' => $mode,
+            'plate_key' => $pk,
+            'plate' => $plateClean,
+            'vehicle_age' => $filePrevAge,
+            'std_km_per_liter' => $stdKml,
+        ];
+    }
+
+    /**
+     * บันทึกอัตราสิ้นเปลืองมาตรฐานหลายคันพร้อมกัน
+     *
+     * @param array<int, array{plate_key: string, plate?: string, std_km_per_liter: mixed}> $entries
+     * @return array{storage: string, updated: int, items: array<string, array{plate_key: string, plate: string, vehicle_age: string, std_km_per_liter: ?float, updated_at: string}>}
+     */
+    public static function bulkSaveStdKml(array $entries, ?DatabaseClient $db = null): array
+    {
+        $now = date('Y-m-d H:i:s');
+        $normalized = [];
+        foreach ($entries as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $pk = self::normalizePlateKey((string)($entry['plate_key'] ?? ''));
+            if ($pk === '') {
+                continue;
+            }
+            $plateClean = trim((string)($entry['plate'] ?? '')) !== '' ? trim((string)$entry['plate']) : $pk;
+            $stdKml = self::normalizeStdKml($entry['std_km_per_liter'] ?? null);
+            $normalized[$pk] = [
+                'plate_key' => $pk,
+                'plate' => $plateClean,
+                'std_km_per_liter' => $stdKml,
+            ];
+        }
+
+        if ($normalized === []) {
+            throw new InvalidArgumentException('ไม่มีรายการรถสำหรับบันทึก');
+        }
+
+        $table = self::getConfiguredTable();
+        if ($table !== '') {
+            try {
+                $client = $db ?? DatabaseClient::fromConfig(dirname(__DIR__) . '/config.php');
+                $existing = self::loadAll($client);
+                $rowsToUpsert = [];
+                $keysToDelete = [];
+
+                foreach ($normalized as $pk => $item) {
+                    $prevAge = (string)($existing[$pk]['vehicle_age'] ?? '');
+                    if ($item['std_km_per_liter'] === null && $prevAge === '') {
+                        $keysToDelete[] = $pk;
+                    } else {
+                        $rowsToUpsert[] = [
+                            'plate_key' => $pk,
+                            'plate' => $item['plate'],
+                            'vehicle_age' => $prevAge,
+                            'std_km_per_liter' => $item['std_km_per_liter'],
+                            'updated_at' => $now,
+                        ];
+                    }
+                }
+
+                if ($rowsToUpsert !== []) {
+                    try {
+                        $client->upsert($table, $rowsToUpsert, false, false);
+                    } catch (RuntimeException $e) {
+                        if ($e->getCode() === 403) {
+                            $client->upsert($table, $rowsToUpsert, false, false, true);
+                        } else {
+                            throw $e;
+                        }
+                    }
+                }
+                foreach ($keysToDelete as $delPk) {
+                    $client->delete($table, ['plate_key' => 'eq.' . $delPk], false);
+                }
+
+                self::$storageMode = 'database';
+                return [
+                    'storage' => 'database',
+                    'updated' => count($normalized),
+                    'items' => self::loadAll($client),
+                ];
+            } catch (Throwable $e) {
+                // fallback ไปที่ไฟล์
+            }
+        }
+
+        $map = self::loadFromFile();
+        foreach ($normalized as $pk => $item) {
+            $prevAge = (string)($map[$pk]['vehicle_age'] ?? '');
+            if ($item['std_km_per_liter'] === null && $prevAge === '') {
+                unset($map[$pk]);
+            } else {
+                $map[$pk] = [
+                    'plate_key' => $pk,
+                    'plate' => $item['plate'],
+                    'vehicle_age' => $prevAge,
+                    'std_km_per_liter' => $item['std_km_per_liter'],
+                    'updated_at' => $now,
+                ];
+            }
+        }
+
+        $mode = self::writeToFile($map, $now);
+
+        return [
+            'storage' => $mode,
+            'updated' => count($normalized),
+            'items' => $map,
         ];
     }
 }

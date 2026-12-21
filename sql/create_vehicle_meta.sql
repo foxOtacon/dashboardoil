@@ -11,6 +11,10 @@ CREATE TABLE IF NOT EXISTS `ser_fleet_vehicle_meta` (
   `plate_key` VARCHAR(64) NOT NULL,
   `plate` VARCHAR(120) NOT NULL DEFAULT '',
   `vehicle_age` VARCHAR(60) NOT NULL DEFAULT '',
+  `std_km_per_liter` DECIMAL(6,2) NULL DEFAULT NULL,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`plate_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- หากสร้างตารางไว้ก่อนหน้านี้แล้ว สามารถเพิ่มคอลัมน์ std_km_per_liter ด้วยคำสั่งนี้:
+-- ALTER TABLE `ser_fleet_vehicle_meta` ADD COLUMN `std_km_per_liter` DECIMAL(6,2) NULL DEFAULT NULL AFTER `vehicle_age`;

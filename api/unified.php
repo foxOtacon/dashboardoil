@@ -118,8 +118,8 @@ try {
     );
 
     $cacheKey = $isCustomRange
-        ? ('unified_v1|range|' . $rawStart . '|' . $rawEnd)
-        : ('unified_v1|month|' . ($rawMonth !== '' ? $rawMonth : 'latest'));
+        ? ('unified_v2|range|' . $rawStart . '|' . $rawEnd)
+        : ('unified_v2|month|' . ($rawMonth !== '' ? $rawMonth : 'latest'));
 
     if (!$forceRefresh) {
         $cached = FuelCache::get($cacheKey, 180);
@@ -203,8 +203,10 @@ try {
     $startDate = $startDt->format('Y-m-d');
     $endDate = $endDt->format('Y-m-d');
     $lookaheadEnd = $endDt->modify('+' . UNI_FALLBACK_MAX_GAP_DAYS . ' days')->format('Y-m-d');
+    $fcLookaheadStart = $endDt->modify('+1 day')->format('Y-m-d');
+    $fcLookaheadEnd = $endDt->modify('+14 days')->format('Y-m-d');
 
-    // ดึงข้อมูลทั้ง 3 ตารางแบบ Parallel
+    // ดึงข้อมูลทั้ง 3 ตารางแบบ Parallel (+ lookahead fleet_card 14 วันเพื่อรู้วันเติมรอบถัดไปสำหรับปิดรอบสุดท้าย)
     $fetched = $db->selectAllParallel([
         'fleet_card' => [
             'table' => 'ser_fleet_card',
@@ -218,6 +220,19 @@ try {
             ],
             'pageSize' => 1000,
             'maxPages' => 15,
+        ],
+        'fleet_card_after' => [
+            'table' => 'ser_fleet_card',
+            'query' => [
+                'select' => 'id,"วันที่ทำรายการ","ทะเบียนรถ"',
+                $txnDateCol => [
+                    'gte.' . $fcLookaheadStart,
+                    'lte.' . $fcLookaheadEnd,
+                ],
+                'order' => $txnDateCol . '.asc,id.asc',
+            ],
+            'pageSize' => 1000,
+            'maxPages' => 3,
         ],
         'morning_talk' => [
             'table' => 'ser_morning_talk',
@@ -248,8 +263,19 @@ try {
     ], 3);
 
     $fleetRows = mergeFleetCardSessions($fetched['fleet_card'] ?? [], 10);
+    $fleetAfterRows = $fetched['fleet_card_after'] ?? [];
     $mtRawRows = $fetched['morning_talk'] ?? [];
     $planRows = $fetched['plans'] ?? [];
+
+    // หาวันเติมน้ำมันถัดไปหลัง $endDate ของแต่ละรถ (สำหรับปิดรอบสุดท้ายของช่วง)
+    $nextRefuelAfterEndByPlate = [];
+    foreach ($fleetAfterRows as $far) {
+        $d = uniParseDate($far['วันที่ทำรายการ'] ?? '');
+        $pk = uniNormalizePlate(uniCleanStr($far['ทะเบียนรถ'] ?? ''));
+        if ($d !== '' && $pk !== '' && !isset($nextRefuelAfterEndByPlate[$pk])) {
+            $nextRefuelAfterEndByPlate[$pk] = $d;
+        }
+    }
 
     $plateDisplayMap = [];
     $registerPlate = static function (string $pKey, string $raw) use (&$plateDisplayMap): void {
@@ -660,7 +686,135 @@ try {
         }
     }
 
-    // คำนวณ Cumulative MTD กม./ลิตร ของแต่ละรถเรียงตามวันที่ (เพื่อแสดงในตารางรายวันด้วย)
+    // 6) คำนวณสูตร "หารลิตรตามวันวิ่งงาน (ser_plans) ในแต่ละรอบเติมน้ำมัน" + แจ้งเตือนข้อมูลไม่ครบ
+    //    - รอบที่ i เริ่มตั้งแต่วันเติมน้ำมัน F[i] จนถึงวันก่อนเติมน้ำมันรอบถัดไป F[i+1] - 1 วัน
+    //    - นับเฉพาะวันที่มีแผนงานใน ser_plans ในช่วงรอบนั้นเป็นตัวหาร (วันที่ไม่มีงานไม่ต้องนำมาคำนวณ)
+    //    - ลิตรเฉลี่ย/วัน = ลิตรที่เติมวันแรกของรอบ ÷ จำนวนวันวิ่งงานจริงในรอบ
+    //    - กม./ลิตร ของแต่ละวัน = ระยะทางวิ่งจริงวันนั้น (ser_morning_talk) ÷ ลิตรเฉลี่ย/วัน
+    $fcEventsByPlate = [];
+    foreach ($fcByPlateDate as $k => $fcInfo) {
+        [$pk, $d] = explode('|', $k, 2);
+        if ($fcInfo['liters'] > 0) {
+            $fcEventsByPlate[$pk][$d] = [
+                'date' => $d,
+                'liters' => (float)$fcInfo['liters'],
+                'amount' => (float)$fcInfo['amount'],
+            ];
+        }
+    }
+
+    $planDatesByPlate = [];
+    foreach ($plansByPlateDate as $k => $plInfo) {
+        [$pk, $d] = explode('|', $k, 2);
+        if ((int)$plInfo['count'] > 0) {
+            $planDatesByPlate[$pk][$d] = true;
+        }
+    }
+
+    $cyclesByPlate = [];
+    $alerts = [];
+
+    foreach ($fcEventsByPlate as $pk => $dateEvents) {
+        ksort($dateEvents);
+        $evList = array_values($dateEvents);
+        $evCount = count($evList);
+        $pDates = array_keys($planDatesByPlate[$pk] ?? []);
+        sort($pDates);
+
+        $meta = $resolveVehicleMeta($pk);
+        $plateDisp = $plateDisplayMap[$pk] ?? $pk;
+
+        for ($i = 0; $i < $evCount; $i++) {
+            $cur = $evList[$i];
+            $cStart = $cur['date'];
+            $nextRefuel = null;
+            $isClosed = false;
+
+            if ($i + 1 < $evCount) {
+                $nextRefuel = $evList[$i + 1]['date'];
+                $nDt = DateTimeImmutable::createFromFormat('!Y-m-d', $nextRefuel, $tz);
+                $cEnd = $nDt ? $nDt->modify('-1 day')->format('Y-m-d') : $endDate;
+                $isClosed = true;
+            } elseif (isset($nextRefuelAfterEndByPlate[$pk])) {
+                $nextRefuel = $nextRefuelAfterEndByPlate[$pk];
+                $nDt = DateTimeImmutable::createFromFormat('!Y-m-d', $nextRefuel, $tz);
+                $dayBeforeNext = $nDt ? $nDt->modify('-1 day')->format('Y-m-d') : $endDate;
+                $cEnd = min($endDate, $dayBeforeNext);
+                $isClosed = ($dayBeforeNext <= $endDate);
+            } else {
+                $cEnd = $endDate;
+                $isClosed = false;
+            }
+
+            // นับวันวิ่งงานจริง (มีแผนงานใน ser_plans) ในช่วง [$cStart .. $cEnd]
+            $workDays = [];
+            foreach ($pDates as $pd) {
+                if ($pd >= $cStart && $pd <= $cEnd) {
+                    $workDays[] = $pd;
+                }
+            }
+            $workCount = count($workDays);
+            $litersPerDay = $workCount > 0 ? ($cur['liters'] / $workCount) : null;
+            $amountPerDay = $workCount > 0 ? ($cur['amount'] / $workCount) : null;
+
+            $cycleObj = [
+                'cycle_no' => $i + 1,
+                'start' => $cStart,
+                'end' => $cEnd,
+                'next_refuel' => $nextRefuel,
+                'is_closed' => $isClosed,
+                'liters' => round($cur['liters'], 3),
+                'amount' => round($cur['amount'], 2),
+                'working_days' => $workCount,
+                'liters_per_day' => $litersPerDay !== null ? round($litersPerDay, 3) : null,
+                'amount_per_day' => $amountPerDay !== null ? round($amountPerDay, 2) : null,
+            ];
+            $cyclesByPlate[$pk][] = $cycleObj;
+
+            if ($workCount === 0) {
+                $alerts[] = [
+                    'type' => 'cycle_no_plans',
+                    'severity' => 'high',
+                    'date' => $cStart,
+                    'plate_key' => $pk,
+                    'plate' => $plateDisp,
+                    'branch' => $meta['branch'],
+                    'driver' => $meta['driver'],
+                    'key' => $pk . '|' . $cStart,
+                    'title' => 'เติมน้ำมันแต่ไม่พบวันวิ่งงาน (ser_plans)',
+                    'detail' => sprintf(
+                        'รอบที่ %d (%s–%s) เติม %.2f ลิตร แต่ไม่พบแผนงานใน ser_plans เลย จึงหารจำนวนวันวิ่งงานไม่ได้',
+                        $i + 1,
+                        $cStart,
+                        $cEnd,
+                        $cur['liters']
+                    ),
+                ];
+            } elseif (!$isClosed) {
+                $alerts[] = [
+                    'type' => 'open_cycle',
+                    'severity' => 'info',
+                    'date' => $cStart,
+                    'plate_key' => $pk,
+                    'plate' => $plateDisp,
+                    'branch' => $meta['branch'],
+                    'driver' => $meta['driver'],
+                    'key' => $pk . '|' . $cStart,
+                    'title' => 'รอบเติมน้ำมันล่าสุดยังไม่ปิดรอบ',
+                    'detail' => sprintf(
+                        'รอบที่ %d (เริ่ม %s, %.2f ลิตร) ยังไม่พบบิลเติมรอบถัดไป คำนวณชั่วคราวถึง %s (%d วันวิ่งงาน)',
+                        $i + 1,
+                        $cStart,
+                        $cur['liters'],
+                        $cEnd,
+                        $workCount
+                    ),
+                ];
+            }
+        }
+    }
+
+    // คำนวณ Cumulative MTD + ผูกรอบเติมน้ำมัน & ตรวจจับข้อมูลไม่ครบในแต่ละแถว
     usort($rows, static function (array $a, array $b): int {
         $c = strcmp($a['date'], $b['date']);
         if ($c !== 0) {
@@ -672,6 +826,8 @@ try {
     $cumByPlate = [];
     foreach ($rows as $idx => $r) {
         $pk = $r['plate_key'];
+        $d = $r['date'];
+
         if (!isset($cumByPlate[$pk])) {
             $cumByPlate[$pk] = ['km' => 0.0, 'liters' => 0.0];
         }
@@ -682,7 +838,134 @@ try {
         $rows[$idx]['cum_km'] = round($cKm, 2);
         $rows[$idx]['cum_liters'] = round($cLit, 3);
         $rows[$idx]['mtd_kml'] = ($cKm > 0 && $cLit > 0) ? round($cKm / $cLit, 2) : null;
+
+        // ค้นหารอบเติมน้ำมันที่ครอบคลุมวันที่ $d ของรถคันนี้
+        $matchedCycle = null;
+        foreach ($cyclesByPlate[$pk] ?? [] as $cyc) {
+            if ($d >= $cyc['start'] && $d <= $cyc['end']) {
+                $matchedCycle = $cyc;
+                break;
+            }
+        }
+
+        $missingFlags = [];
+        $cycleStatus = 'excluded_no_plan';
+        $allocLiters = null;
+        $allocAmount = null;
+        $cycleDailyKml = null;
+        $cycleDailyBpk = null;
+
+        if (!$r['has_plan']) {
+            // วันที่ไม่มีแผนงานใน ser_plans ไม่ต้องนำมาคำนวณตามสูตร
+            $cycleStatus = 'excluded_no_plan';
+            if ($r['has_fc'] && $matchedCycle !== null && $matchedCycle['working_days'] === 0) {
+                $cycleStatus = 'cycle_no_plans';
+                $missingFlags[] = 'cycle_no_plans';
+            }
+        } elseif ($matchedCycle === null) {
+            // มีแผนงาน แต่เกิดก่อนวันเติมน้ำมันครั้งแรกของรถคันนี้ในช่วง (หรือรถไม่มีบิลเติมน้ำมันเลย)
+            $cycleStatus = 'before_first_refuel';
+            $missingFlags[] = 'before_first_refuel';
+            $alerts[] = [
+                'type' => 'before_first_refuel',
+                'severity' => 'warn',
+                'date' => $d,
+                'plate_key' => $pk,
+                'plate' => $r['plate'],
+                'branch' => $r['branch'],
+                'driver' => $r['driver'],
+                'key' => $r['key'],
+                'title' => 'มีแผนงานแต่ยังไม่พบวันเติมน้ำมันตั้งต้น',
+                'detail' => sprintf('มีแผนงาน %d งาน แต่วันที่ %s อยู่ก่อนวันเติมน้ำมันครั้งแรกในช่วง (หรือยังไม่มีบิล Fleet Card)', $r['plan_count'], $d),
+            ];
+        } else {
+            // อยู่ในรอบเติมน้ำมัน และมีแผนงานใน ser_plans
+            $allocLiters = $matchedCycle['liters_per_day'];
+            $allocAmount = $matchedCycle['amount_per_day'];
+
+            if (!$r['has_mt']) {
+                $cycleStatus = 'missing_mt';
+                $missingFlags[] = 'missing_mt';
+                $alerts[] = [
+                    'type' => 'missing_mt',
+                    'severity' => 'high',
+                    'date' => $d,
+                    'plate_key' => $pk,
+                    'plate' => $r['plate'],
+                    'branch' => $r['branch'],
+                    'driver' => $r['driver'],
+                    'key' => $r['key'],
+                    'title' => 'มีแผนงานแต่ไม่ลง Morning Talk',
+                    'detail' => sprintf('วิ่งงาน %d งาน (รอบที่ %d: %.2f ล./วัน) แต่ไม่มีข้อมูลเลขไมล์ใน ser_morning_talk', $r['plan_count'], $matchedCycle['cycle_no'], (float)$allocLiters),
+                ];
+            } elseif ($r['mt_source'] === 'pending_end') {
+                $cycleStatus = 'missing_mt_end';
+                $missingFlags[] = 'missing_mt_end';
+                $alerts[] = [
+                    'type' => 'missing_mt_end',
+                    'severity' => 'warn',
+                    'date' => $d,
+                    'plate_key' => $pk,
+                    'plate' => $r['plate'],
+                    'branch' => $r['branch'],
+                    'driver' => $r['driver'],
+                    'key' => $r['key'],
+                    'title' => 'Morning Talk ไม่มีเลขไมล์สิ้นสุด',
+                    'detail' => sprintf('กรอกเฉพาะไมล์เริ่ม (%s) ยังไม่มีไมล์สิ้นสุดและหาวันถัดไปแทนไม่ได้', $r['mt_start_odo'] !== null ? number_format($r['mt_start_odo']) : '-'),
+                ];
+            } elseif ($r['mt_source'] === 'invalid_odo' || $r['mt_distance_km'] <= 0) {
+                $cycleStatus = 'invalid_mt_odo';
+                $missingFlags[] = 'invalid_mt_odo';
+                $alerts[] = [
+                    'type' => 'invalid_mt_odo',
+                    'severity' => 'high',
+                    'date' => $d,
+                    'plate_key' => $pk,
+                    'plate' => $r['plate'],
+                    'branch' => $r['branch'],
+                    'driver' => $r['driver'],
+                    'key' => $r['key'],
+                    'title' => 'เลขไมล์ Morning Talk ผิดปกติ',
+                    'detail' => sprintf(
+                        'ไมล์เริ่ม %s → สิ้นสุด %s (ติดลบ/เป็น 0/กระโดดเกิน 1,500 กม.) คำนวณ กม./ลิตร ไม่ได้',
+                        $r['mt_start_odo'] !== null ? number_format($r['mt_start_odo']) : '-',
+                        $r['mt_end_odo'] !== null ? number_format($r['mt_end_odo']) : '-'
+                    ),
+                ];
+            } else {
+                $cycleStatus = 'calculated';
+                if ($allocLiters !== null && $allocLiters > 0) {
+                    $cycleDailyKml = round($r['mt_distance_km'] / $allocLiters, 2);
+                }
+                if ($allocAmount !== null && $r['mt_distance_km'] > 0) {
+                    $cycleDailyBpk = round($allocAmount / $r['mt_distance_km'], 2);
+                }
+            }
+        }
+
+        $rows[$idx]['cycle_no'] = $matchedCycle ? $matchedCycle['cycle_no'] : null;
+        $rows[$idx]['cycle_start'] = $matchedCycle ? $matchedCycle['start'] : null;
+        $rows[$idx]['cycle_end'] = $matchedCycle ? $matchedCycle['end'] : null;
+        $rows[$idx]['cycle_next_refuel'] = $matchedCycle ? $matchedCycle['next_refuel'] : null;
+        $rows[$idx]['cycle_closed'] = $matchedCycle ? $matchedCycle['is_closed'] : false;
+        $rows[$idx]['cycle_liters'] = $matchedCycle ? $matchedCycle['liters'] : null;
+        $rows[$idx]['cycle_working_days'] = $matchedCycle ? $matchedCycle['working_days'] : 0;
+        $rows[$idx]['allocated_liters'] = $allocLiters;
+        $rows[$idx]['allocated_amount'] = $allocAmount;
+        $rows[$idx]['cycle_daily_kml'] = $cycleDailyKml;
+        $rows[$idx]['cycle_daily_bpk'] = $cycleDailyBpk;
+        $rows[$idx]['cycle_status'] = $cycleStatus;
+        $rows[$idx]['missing_flags'] = $missingFlags;
     }
+
+    // เรียง alerts ล่าสุดขึ้นก่อน
+    usort($alerts, static function (array $a, array $b): int {
+        $c = strcmp($b['date'], $a['date']);
+        if ($c !== 0) {
+            return $c;
+        }
+        return strcmp($a['plate'], $b['plate']);
+    });
 
     // เรียง rows ล่าสุดขึ้นก่อน (วันที่มาก -> น้อย)
     usort($rows, static function (array $a, array $b): int {
@@ -769,9 +1052,11 @@ try {
             'fc_liters' => round($totalFcLiters, 2),
             'fc_amount' => round($totalFcAmount, 2),
             'fc_vehicles' => count($fcVehicleSet),
+            'alert_count' => count($alerts),
         ],
         'rows' => $rows,
         'vehicles' => $vehiclesOut,
+        'alerts' => $alerts,
     ];
 
     $json = json_encode($response, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);

@@ -70,6 +70,14 @@ renderLayoutStart([
       <input id="uniSearchInput" type="search" placeholder="ค้นหาทะเบียน, คนขับ, สาขา, SO, ปั๊ม..." class="w-full pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-brand-600 outline-none text-xs sm:text-sm">
     </div>
   </div>
+
+  <!-- Formula Strip -->
+  <div class="rounded-xl bg-emerald-50/70 border border-emerald-200/80 px-3.5 py-2 text-xs text-emerald-950 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+    <div>
+      <span class="font-semibold">สูตรรอบเติมน้ำมัน × แผนงาน (ser_plans):</span>
+      <span>ลิตรเฉลี่ย/วัน = ลิตรที่เติมวันแรกของรอบ ÷ จำนวนวันที่มีงานใน <code class="font-mono bg-white/80 px-1 rounded">ser_plans</code> ก่อนเติมรอบถัดไป (วันไม่มีงานไม่นำมาคิด) → กม./ลิตร = ระยะทางวันนั้น (<code class="font-mono bg-white/80 px-1 rounded">ser_morning_talk</code>) ÷ ลิตรเฉลี่ย/วัน</span>
+    </div>
+  </div>
 </section>
 
 <!-- 4 KPI Cards (Overview of all 3 tables) -->
@@ -136,6 +144,11 @@ renderLayoutStart([
         <span>สรุปรวมรายคัน (360°)</span>
         <span id="uniTabVehCnt" class="table-tab-count">0</span>
       </button>
+      <button type="button" class="table-tab uni-view-tab" data-view="alerts">
+        <span class="table-tab-dot" style="--tab-color:#dc2626"></span>
+        <span>แจ้งเตือนข้อมูลไม่ครบ</span>
+        <span id="uniTabAlertCnt" class="table-tab-count">0</span>
+      </button>
     </div>
 
     <div class="flex items-center gap-2 text-[11px] text-slate-500 flex-wrap">
@@ -157,9 +170,9 @@ renderLayoutStart([
             <th class="text-center">แผนงาน (Plans)</th>
             <th class="text-center">ไมล์ Morning Talk</th>
             <th class="text-right">ระยะทาง (กม.)</th>
-            <th class="text-right">เติม (ลิตร)</th>
-            <th class="text-right">ค่าน้ำมัน (฿)</th>
-            <th class="text-center">กม./ลิตร MTD</th>
+            <th class="text-right">เติมจริง (ลิตร)</th>
+            <th class="text-right">ลิตรเฉลี่ย/วัน (รอบ)</th>
+            <th class="text-center">กม./ลิตร (รอบเติม)</th>
           </tr>
         </thead>
         <tbody id="uniDailyBody">
@@ -197,6 +210,37 @@ renderLayoutStart([
         </thead>
         <tbody id="uniVehiclesBody">
           <tr><td colspan="10" class="empty-state">กำลังโหลดข้อมูล...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- View 3: Missing Data Alerts -->
+  <div id="uniAlertsView" class="hidden">
+    <div class="px-5 py-3 bg-rose-50/50 border-b border-rose-100 flex items-center justify-between gap-2 flex-wrap">
+      <div class="flex items-center gap-1.5 flex-wrap text-xs" id="uniAlertTypeFilters">
+        <button type="button" class="mini-tab uni-alert-filter active px-2.5 py-1 rounded-md font-medium" data-atype="all">ทั้งหมด</button>
+        <button type="button" class="mini-tab uni-alert-filter px-2.5 py-1 rounded-md font-medium" data-atype="missing_mt">ขาด Morning Talk</button>
+        <button type="button" class="mini-tab uni-alert-filter px-2.5 py-1 rounded-md font-medium" data-atype="missing_mt_end">รอไมล์สิ้นสุด</button>
+        <button type="button" class="mini-tab uni-alert-filter px-2.5 py-1 rounded-md font-medium" data-atype="invalid_mt_odo">ไมล์ผิดปกติ</button>
+        <button type="button" class="mini-tab uni-alert-filter px-2.5 py-1 rounded-md font-medium" data-atype="before_first_refuel">ก่อนวันเติมครั้งแรก</button>
+        <button type="button" class="mini-tab uni-alert-filter px-2.5 py-1 rounded-md font-medium" data-atype="cycle_no_plans">เติมแต่ไม่มีงาน</button>
+        <button type="button" class="mini-tab uni-alert-filter px-2.5 py-1 rounded-md font-medium" data-atype="open_cycle">รอบยังไม่ปิด</button>
+      </div>
+      <span id="uniAlertSummaryText" class="text-xs font-semibold text-rose-700">0 รายการ</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>วันที่</th>
+            <th>ทะเบียนรถ / สาขา / คนขับ</th>
+            <th>ประเภทข้อมูลไม่ครบ</th>
+            <th>รายละเอียดสิ่งที่ขาด / ผลกระทบ</th>
+          </tr>
+        </thead>
+        <tbody id="uniAlertsBody">
+          <tr><td colspan="4" class="empty-state">ไม่พบข้อมูลไม่ครบในช่วงที่เลือก</td></tr>
         </tbody>
       </table>
     </div>

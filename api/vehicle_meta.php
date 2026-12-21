@@ -50,23 +50,54 @@ try {
 
     if ($action === 'delete' || $action === 'clear') {
         $result = VehicleMetaStore::saveVehicleAge($plateKey, $plate, null);
+        FuelCache::invalidateAll();
+        echo json_encode([
+            'ok' => true,
+            'storage' => $result['storage'],
+            'plate_key' => $result['plate_key'],
+            'plate' => $result['plate'],
+            'vehicle_age' => $result['vehicle_age'],
+            'vehicle_age_sort' => $result['vehicle_age_sort'],
+            'std_km_per_liter' => $result['std_km_per_liter'],
+        ], JSON_UNESCAPED_UNICODE);
     } elseif ($action === 'set') {
         $rawAge = isset($input['vehicle_age']) ? (string)$input['vehicle_age'] : '';
         $result = VehicleMetaStore::saveVehicleAge($plateKey, $plate, $rawAge);
+        FuelCache::invalidateAll();
+        echo json_encode([
+            'ok' => true,
+            'storage' => $result['storage'],
+            'plate_key' => $result['plate_key'],
+            'plate' => $result['plate'],
+            'vehicle_age' => $result['vehicle_age'],
+            'vehicle_age_sort' => $result['vehicle_age_sort'],
+            'std_km_per_liter' => $result['std_km_per_liter'],
+        ], JSON_UNESCAPED_UNICODE);
+    } elseif ($action === 'set_std_kml' || $action === 'clear_std_kml') {
+        $rawStdKml = $action === 'clear_std_kml' ? null : ($input['std_km_per_liter'] ?? null);
+        $result = VehicleMetaStore::saveStdKml($plateKey, $plate, $rawStdKml);
+        FuelCache::invalidateAll();
+        echo json_encode([
+            'ok' => true,
+            'storage' => $result['storage'],
+            'plate_key' => $result['plate_key'],
+            'plate' => $result['plate'],
+            'vehicle_age' => $result['vehicle_age'],
+            'std_km_per_liter' => $result['std_km_per_liter'],
+        ], JSON_UNESCAPED_UNICODE);
+    } elseif ($action === 'bulk_set_std_kml') {
+        $entries = isset($input['entries']) && is_array($input['entries']) ? $input['entries'] : [];
+        $result = VehicleMetaStore::bulkSaveStdKml($entries);
+        FuelCache::invalidateAll();
+        echo json_encode([
+            'ok' => true,
+            'storage' => $result['storage'],
+            'updated' => $result['updated'],
+            'items' => $result['items'],
+        ], JSON_UNESCAPED_UNICODE);
     } else {
         throw new InvalidArgumentException("ไม่รู้จัก action: {$action}");
     }
-
-    FuelCache::invalidateAll();
-
-    echo json_encode([
-        'ok' => true,
-        'storage' => $result['storage'],
-        'plate_key' => $result['plate_key'],
-        'plate' => $result['plate'],
-        'vehicle_age' => $result['vehicle_age'],
-        'vehicle_age_sort' => $result['vehicle_age_sort'],
-    ], JSON_UNESCAPED_UNICODE);
 } catch (InvalidArgumentException $e) {
     http_response_code(400);
     echo json_encode([
